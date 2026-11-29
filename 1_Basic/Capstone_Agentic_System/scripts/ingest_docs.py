@@ -20,7 +20,13 @@ Steps (built one at a time; the ones marked "to do" aren't written yet):
                   (one listing, matched by load_data's object names). Its gs://
                   address, MD5 (the parse cache key) and generation are kept
                   for steps 4 and 5. Unregistered objects are logged, not used.
-  4. Parse      - to do: Layout Parser reads each PDF (OCR for the scan).
+  4. Parse      - the pinned Layout Parser reads each PDF from the bucket (OCR for
+                  the scan) and returns its text with headings, in rough chunks.
+                  Results are cached in output/parsed/, keyed by the file's MD5
+                  and the parse settings, so a rerun parses (and pays for) only
+                  new or changed files. A quality gate then checks every result
+                  (chunks, enough text, its own ID in its text) before anything
+                  else is paid for or the index is replaced.
   5. Chunks     - to do: one chunk per section, labelled from the register.
   6. Embed      - to do: RETRIEVAL_DOCUMENT embeddings.
   7. Save       - to do: WRITE_TRUNCATE into doc_chunks.
@@ -33,7 +39,11 @@ in the index is what proves that filter works.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+import time
+from datetime import datetime, timezone
 
 from common import config
 from common.utils import fail, log
@@ -49,6 +59,9 @@ DOC_TYPES = {"runbook", "postmortem"}
 MEDIA = {"pdf_text", "pdf_scan"}          # pdf_scan has no text layer: the parse needs OCR
 VERSION_REF = re.compile(r"(?P<doc_id>\S+) v(?P<version>\d+)")
 LAYOUT_PARSER_TYPE = "LAYOUT_PARSER_PROCESSOR"
+# Below this, a "successful" parse is treated as empty. Measured 2026-11-29: the shortest real
+# document has 856 characters; the PDF's info table alone has ~145-180 (and holds the doc ID).
+MIN_TEXT_CHARS = 400
 
 
 # -----------------------------------------------------------------------------
@@ -155,7 +168,7 @@ def ensure_processor(client) -> str:
     from google.api_core.exceptions import NotFound
     from google.cloud import documentai
 
-    parent =client.common_location_path(config.PROJECT_ID, config.DOCUMENT_AI_LOCATION)
+    parent = client.common_location_path(config.PROJECT_ID, config.DOCUMENT_AI_LOCATION)
     id_file = config.DOCUMENT_AI_PROCESSOR_ID_FILE
     id_file.parent.mkdir(parents=True, exist_ok=True)
     processor = None
@@ -287,13 +300,178 @@ def find_sources(gcs, register: list[dict]) -> dict[str, dict]:
 
 
 # -----------------------------------------------------------------------------
+# 4. Parse
+# -----------------------------------------------------------------------------
+
+def parse_options():
+    """Layout Parser settings: chunk size (a maximum, not a target) and headings kept on each chunk.
+
+    Every setting here must also be in cache_path's settings text.
+    """
+    from google.cloud import documentai
+
+    return documentai.ProcessOptions(layout_config=documentai.ProcessOptions.LayoutConfig(
+        chunking_config=documentai.ProcessOptions.LayoutConfig.ChunkingConfig(
+            chunk_size=config.CHUNK_SIZE, include_ancestor_headings=config.INCLUDE_ANCESTOR_HEADINGS)))
+
+
+def cache_path(row: dict, source: dict):
+    """output/parsed/<doc_id>_v<version>__<key>.json, where the key covers everything that changes the result.
+
+    Same file + same settings -> same path -> parsed once, read back after that.
+    """
+    # a. Everything that changes the parse result. Keep it in step with parse_options():
+    #    a setting added there and not here would let a rerun read an old, different parse.
+    settings = f"{config.DOCUMENT_AI_PROCESSOR_VERSION}|{config.CHUNK_SIZE}|{config.INCLUDE_ANCESTOR_HEADINGS}"
+
+    # b. The file's content (MD5 from step 3) + the settings, as a short code that is safe in a file name.
+    key = hashlib.sha256(f"{source['md5']}|{settings}".encode("utf-8")).hexdigest()[:16]
+
+    # c. doc_id and version first, so you can tell the files apart in output/parsed/.
+    return config.PARSED_DIR / f"{row['doc_id']}_v{row['version']}__{key}.json"
+
+
+def parse_one(client, version_name: str, uri: str) -> dict:
+    """One online Document AI call for one PDF in the bucket; returns the result as plain JSON (a dict)."""
+    from google.cloud import documentai
+
+    request = documentai.ProcessRequest(
+        name=version_name,
+        gcs_document=documentai.GcsDocument(gcs_uri=uri, mime_type="application/pdf"),
+        process_options=parse_options())
+    document = client.process_document(request=request, timeout=120).document
+    return json.loads(documentai.Document.to_json(document))   # keys come back camelCase
+
+
+def read_cached(path) -> dict | None:
+    """The saved parse record at path, or None if there is none.
+
+    One of the two places that know where the cache lives (local disk for now).
+    Moving the cache to the bucket later changes only these two functions.
+    """
+    if not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_cached(path, record: dict) -> None:
+    """Save a parse record at path (local disk for now; see read_cached)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+
+
+def parse_all(client, version_name: str, register: list[dict], sources: dict) -> dict[str, dict]:
+    """Every registered PDF parsed (or read from the cache). Returns {doc_key: raw Document AI JSON}.
+
+    The first paid step: each parse is billed per page. The cache makes a rerun free:
+    the cache file's name covers the file's MD5 and the parse settings (cache_path),
+    so a changed PDF or a changed setting is parsed again, and nothing else is.
+    """
+    from google.api_core.exceptions import InvalidArgument
+
+    parsed = {}
+
+    for row in register:
+        key = row["doc_key"]
+        source = sources[key]
+        path = cache_path(row, source)
+
+        # a. Cached: same file, same settings -> read it back, no Document AI call.
+        cached = read_cached(path)
+        if cached is not None:
+            parsed[key] = cached["document"]
+            log("cache", f"{key:18} parse reused ({path.name})")
+            continue
+
+        # b. Parse. A file Document AI rejects (broken PDF, too many pages for an online call)
+        #    stops the run with its name; other errors (timeout, quota) stop it too, and the
+        #    next run skips everything already cached.
+        started = time.monotonic()
+        try:
+            raw = parse_one(client, version_name, source["uri"])
+        except InvalidArgument as exc:
+            fail(f"Document AI rejected {key} ({source['uri']}): {str(exc)[:200]}")
+        seconds = time.monotonic() - started
+
+        # c. Save it with a note of what it is, so each cache file explains itself.
+        write_cached(path, {
+            "meta": {
+                "doc_key": key, "uri": source["uri"], "md5": source["md5"], "generation": source["generation"],
+                "processor_version": config.DOCUMENT_AI_PROCESSOR_VERSION,
+                "chunk_size": config.CHUNK_SIZE,
+                "include_ancestor_headings": config.INCLUDE_ANCESTOR_HEADINGS,
+                "parsed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "seconds": round(seconds, 1),
+            },
+            "document": raw,
+        })
+
+        # d. Keep it for steps 5-7 in this run.
+        parsed[key] = raw
+        chunks = len(raw.get("chunkedDocument", {}).get("chunks", []))
+        log("parse", f"{key:18} {chunks:2} chunk(s) in {seconds:.1f}s"
+                     f"{'  (OCR)' if row['media'] == 'pdf_scan' else ''}")
+
+    return parsed
+
+
+def chunk_texts(raw: dict) -> list[str]:
+    """The text of each chunk in one Document AI result (camelCase keys, as saved in the cache). Step 5 reuses it."""
+    return [chunk.get("content", "") for chunk in raw.get("chunkedDocument", {}).get("chunks", [])]
+
+
+def quality_gate(register: list[dict], parsed: dict[str, dict]) -> None:
+    """Stop before step 6 (embeddings, paid) and step 7 (replaces doc_chunks) if parsing didn't really work.
+
+    Document AI reports success even when OCR read nothing or the wrong file sits under the
+    right name, so the result itself is checked. Lists every problem at once.
+    """
+    problems = []
+    total_chunks = 0
+
+    for row in register:
+        key = row["doc_key"]
+
+        # a. A result exists at all (parse_all should guarantee it; cheap to check).
+        if key not in parsed:
+            problems.append(f"{key}: no parse result")
+            continue
+
+        # b. It has chunks.
+        texts = chunk_texts(parsed[key])
+        total_chunks += len(texts)
+        if not texts:
+            problems.append(f"{key}: the parse returned no chunks")
+            continue
+
+        # c. Enough real text: a blank OCR result or an empty page still comes back as "success".
+        text = "\n".join(texts).strip()
+        if len(text) < MIN_TEXT_CHARS:
+            problems.append(f"{key}: only {len(text)} characters of text (expected at least {MIN_TEXT_CHARS})")
+            continue
+
+        # d. Its own ID is in its text (every runbook and postmortem prints it in the title):
+        #    proves OCR really read the scan, and that this is the file the register means.
+        if row["doc_id"] not in text:
+            scan = " (scan: OCR may have failed)" if row["media"] == "pdf_scan" else ""
+            problems.append(f"{key}: {row['doc_id']} not found in its own text{scan}; "
+                            "OCR didn't read it, or this is the wrong file")
+
+    # e. Stop once, with everything that's wrong.
+    if problems:
+        fail(f"{len(problems)} parsed document(s) failed the quality gate:\n  - " + "\n  - ".join(problems))
+
+    # f. All good.
+    log("ok", f"{len(register)} documents parsed, {total_chunks} chunks, every document's own ID found")
+
+
+# -----------------------------------------------------------------------------
 
 def main() -> None:
     from google.cloud import bigquery, storage
 
     print(f"project {config.PROJECT_ID} | dataset {config.BQ_DATASET} | bucket gs://{config.GCS_BUCKET}\n")
     bq = bigquery.Client(project=config.PROJECT_ID, location=config.BIGQUERY_LOCATION)
-
     gcs = storage.Client(project=config.PROJECT_ID)
 
     log("step", "1. register")
@@ -309,6 +487,11 @@ def main() -> None:
 
     log("step", "3. bucket")
     sources = find_sources(gcs, register)        # steps 4 and 5 read uri, md5, generation from it
+
+    log("step", "4. parse")
+    parsed = parse_all(docai, version_name, register, sources)     # {doc_key: Document AI result}
+    quality_gate(register, parsed)                                 # before anything else is paid for
+
 
 if __name__ == "__main__":
     try:
