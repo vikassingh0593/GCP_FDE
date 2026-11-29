@@ -11,8 +11,15 @@ Steps (built one at a time; the ones marked "to do" aren't written yet):
                   status, type, dates). Metadata never comes from the PDF.
                   Checked before anything is parsed: required fields, allowed
                   values, unique keys, exactly one current version per document.
-  2. Processor  - to do: get or create the Document AI Layout Parser processor.
-  3. Bucket     - to do: every registered PDF is in the bucket.
+  2. Processor  - the Document AI Layout Parser processor: found by its saved ID,
+                  then by display name, created only if neither works (a rerun
+                  never makes a second one). Checked: a Layout Parser, enabled,
+                  and the pinned version still offered. Its ID is saved to
+                  output/ so later runs reuse it.
+  3. Bucket     - every registered PDF is in the bucket, non-empty and a PDF
+                  (one listing, matched by load_data's object names). Its gs://
+                  address, MD5 (the parse cache key) and generation are kept
+                  for steps 4 and 5. Unregistered objects are logged, not used.
   4. Parse      - to do: Layout Parser reads each PDF (OCR for the scan).
   5. Chunks     - to do: one chunk per section, labelled from the register.
   6. Embed      - to do: RETRIEVAL_DOCUMENT embeddings.
@@ -41,6 +48,7 @@ REGISTER_COLUMNS = (
 DOC_TYPES = {"runbook", "postmortem"}
 MEDIA = {"pdf_text", "pdf_scan"}          # pdf_scan has no text layer: the parse needs OCR
 VERSION_REF = re.compile(r"(?P<doc_id>\S+) v(?P<version>\d+)")
+LAYOUT_PARSER_TYPE = "LAYOUT_PARSER_PROCESSOR"
 
 
 # -----------------------------------------------------------------------------
@@ -125,12 +133,168 @@ def check_register(rows: list[dict]) -> None:
 
 
 # -----------------------------------------------------------------------------
+# 2. Processor
+# -----------------------------------------------------------------------------
+
+def docai_client():
+    """Document AI client for the processor's region (us or eu); the default address won't find it."""
+    from google.cloud import documentai
+
+    return documentai.DocumentProcessorServiceClient(
+        client_options={"api_endpoint": f"{config.DOCUMENT_AI_LOCATION}-documentai.googleapis.com"})
+
+
+def ensure_processor(client) -> str:
+    """Full name of the pinned Layout Parser version, after finding or creating the processor.
+
+    Three ways, in order, stopping at the first that works: the saved ID, the
+    display name, then create. So a rerun never makes a second processor, and a
+    stale saved ID (processor deleted, file from another project) falls back to
+    the name instead of failing later inside the parse calls.
+    """
+    from google.api_core.exceptions import NotFound
+    from google.cloud import documentai
+
+    parent =client.common_location_path(config.PROJECT_ID, config.DOCUMENT_AI_LOCATION)
+    id_file = config.DOCUMENT_AI_PROCESSOR_ID_FILE
+    id_file.parent.mkdir(parents=True, exist_ok=True)
+    processor = None
+
+    # a. The saved ID: one call instead of listing every processor in the project.
+    if id_file.exists():
+        saved_id = id_file.read_text(encoding="utf-8").strip()
+        if saved_id:
+            try:
+                processor = client.get_processor(name=client.processor_path(
+                    config.PROJECT_ID, config.DOCUMENT_AI_LOCATION, saved_id))
+                log("reuse", f"Document AI processor {saved_id}")
+            except NotFound:
+                log("warn", f"saved processor ID {saved_id} no longer exists; looking it up by name")
+
+    # b. By display name, exactly: the project holds other teams' Layout Parsers too.
+    if processor is None:
+        for existing in client.list_processors(parent=parent):
+            if existing.display_name == config.DOCUMENT_AI_PROCESSOR_NAME:
+                processor = existing
+                log("found", f"Document AI processor {existing.name.rsplit('/', 1)[-1]} "
+                             f"({config.DOCUMENT_AI_PROCESSOR_NAME})")
+                break
+
+    # c. Create it: free; pages are billed only when parsed (step 4).
+    if processor is None:
+        processor = client.create_processor(
+            parent=parent,
+            processor=documentai.Processor(display_name=config.DOCUMENT_AI_PROCESSOR_NAME,
+                                           type_=LAYOUT_PARSER_TYPE))
+        log("create", f"Document AI processor {processor.name.rsplit('/', 1)[-1]} "
+                      f"({config.DOCUMENT_AI_PROCESSOR_NAME})")
+
+    # d. Usable? A same-named processor of another type, or a disabled one, would fail every parse.
+    processor_id = processor.name.rsplit("/", 1)[-1]
+    if processor.type_ != LAYOUT_PARSER_TYPE:
+        fail(f"processor {processor_id} ({processor.display_name}) is a {processor.type_}, "
+             f"not a {LAYOUT_PARSER_TYPE}. Set a new DOCUMENT_AI_PROCESSOR_NAME in lab.env.")
+    if processor.state != documentai.Processor.State.ENABLED:
+        fail(f"processor {processor_id} ({processor.display_name}) is {processor.state.name}, not ENABLED. "
+             "Enable it in the Document AI console, then run again.")
+
+    # e. Remember it, only once it passed the checks.
+    id_file.write_text(processor_id, encoding="utf-8")
+
+    # f. The pinned parser version: versions retire and change their output, so check it now,
+    #    not after 13 failed parses.
+    version_name = client.processor_version_path(
+        config.PROJECT_ID, config.DOCUMENT_AI_LOCATION, processor_id, config.DOCUMENT_AI_PROCESSOR_VERSION)
+    try:
+        client.get_processor_version(name=version_name)
+    except NotFound:
+        offered = sorted(v.name.rsplit("/", 1)[-1] for v in client.list_processor_versions(parent=processor.name))
+        fail(f"Layout Parser version {config.DOCUMENT_AI_PROCESSOR_VERSION} is not offered.\n"
+             f"  Offered: {', '.join(offered) or 'none'}\n"
+             "  Set DOCUMENT_AI_PROCESSOR_VERSION in lab.env to one of them.")
+    log("ok", f"processor {processor_id}, version {config.DOCUMENT_AI_PROCESSOR_VERSION}")
+
+    # g. Step 4 parses with this exact version.
+    return version_name
+
+
+# -----------------------------------------------------------------------------
+# 3. Bucket
+# -----------------------------------------------------------------------------
+
+def find_sources(gcs, register: list[dict]) -> dict[str, dict]:
+    """Every registered PDF is in the bucket, non-empty and a PDF. Returns its source details by doc_key.
+
+    Checked before anything is parsed, so a missing file stops the run here, by name,
+    not as a parse error in step 4. The MD5 is the parse cache key (step 4); the MD5
+    and generation are each chunk's provenance (step 5).
+    """
+    problems = []
+    sources = {}
+
+    # a. List the bucket once: every object under the docs prefix, as {object name: blob}.
+    #    gcs.list_blobs(config.GCS_BUCKET, prefix=f"{config.GCS_DOCS_PREFIX}/")
+    in_bucket = {b.name: b for b in gcs.list_blobs(config.GCS_BUCKET, prefix=f"{config.GCS_DOCS_PREFIX}/")}
+
+    # b. For each register row: its object name (same rule as load_data's upload),
+    #    then look it up in the listing.
+    #    config.gcs_doc_path(config.DOCS_DIR / row["file_path"])  ->  in_bucket.get(name)
+    for row in register:
+        name = config.gcs_doc_path(config.DOCS_DIR / row["file_path"])
+        blob = in_bucket.get(name)                 # None: not in the bucket
+        uri = config.gcs_uri(name)
+
+        # c. Problems for this row (append, don't stop yet), then `continue` to the next row:
+        #    - not in the bucket   (blob is None)
+        #    - empty               (blob.size is 0)
+        #    - not a PDF           (blob.content_type != "application/pdf")
+        #    Each message starts with row["doc_key"] and shows uri.
+        if blob is None:
+            problems.append(f"{row['doc_key']}: {uri} is not in the bucket. Run: python -m scripts.load_data")
+            continue
+        if not blob.size:
+            problems.append(f"{row['doc_key']}: {uri} is empty (0 bytes)")
+            continue
+        if blob.content_type != "application/pdf":
+            problems.append(f"{row['doc_key']}: {uri} is {blob.content_type!r}, not application/pdf")
+            continue
+
+        # d. Otherwise keep its source details under row["doc_key"]:
+        #    uri, md5 (blob.md5_hash), generation (blob.generation), size (blob.size)
+        sources[row["doc_key"]] = {
+            "uri": uri,
+            "md5": blob.md5_hash,
+            "generation": blob.generation,
+            "size": blob.size,
+        }
+
+    # e. Objects in the bucket that the register doesn't list: not an error,
+    #    just log("skip", ...) each one, so they're visible.
+    expected = {config.gcs_doc_path(config.DOCS_DIR / r["file_path"]) for r in register}
+    for name in sorted(set(in_bucket) - expected):
+        log("skip", f"{config.gcs_uri(name)} is not in the register; not ingested")
+
+    # f. Any problems -> fail(...) once, with all of them (same pattern as check_register).
+    if problems:
+        fail(f"{len(problems)} registered document(s) can't be read from the bucket:\n  - "
+             + "\n  - ".join(problems))
+
+    # g. log("ok", ...) one summary line (how many PDFs, total size), then return sources.
+    total_size = sum(s["size"] for s in sources.values())
+    log("ok", f"{len(sources)} PDFs in gs://{config.GCS_BUCKET}/{config.GCS_DOCS_PREFIX}/ "
+              f"({total_size / 1024:.0f} KB)")
+    return sources
+
+
+# -----------------------------------------------------------------------------
 
 def main() -> None:
-    from google.cloud import bigquery
+    from google.cloud import bigquery, storage
 
     print(f"project {config.PROJECT_ID} | dataset {config.BQ_DATASET} | bucket gs://{config.GCS_BUCKET}\n")
     bq = bigquery.Client(project=config.PROJECT_ID, location=config.BIGQUERY_LOCATION)
+
+    gcs = storage.Client(project=config.PROJECT_ID)
 
     log("step", "1. register")
     register = read_register(bq)
@@ -139,6 +303,12 @@ def main() -> None:
               f"({sum(r['status'] == 'current' for r in register)} current, "
               f"{sum(r['media'] == 'pdf_scan' for r in register)} scanned)")
 
+    log("step", "2. processor")
+    docai = docai_client()
+    version_name = ensure_processor(docai)        # step 4 parses with this exact version
+
+    log("step", "3. bucket")
+    sources = find_sources(gcs, register)        # steps 4 and 5 read uri, md5, generation from it
 
 if __name__ == "__main__":
     try:
