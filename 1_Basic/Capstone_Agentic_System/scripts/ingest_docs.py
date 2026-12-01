@@ -27,7 +27,13 @@ Steps (built one at a time; the ones marked "to do" aren't written yet):
                   new or changed files. A quality gate then checks every result
                   (chunks, enough text, its own ID in its text) before anything
                   else is paid for or the index is replaced.
-  5. Chunks     - to do: one chunk per section, labelled from the register.
+  5. Chunks     - each parsed document becomes one chunk per section: the info
+                  table above the title dropped, split at every heading of
+                  level 2 or deeper, each chunk carrying its parent headings
+                  (so "### Fix" under "## Root cause" is "Root cause > Fix")
+                  and the document title. Labels come from the register,
+                  never the PDF; provenance (uri, MD5, generation, parser
+                  version) is kept. Pure Python, from the cached parses.
   6. Embed      - to do: RETRIEVAL_DOCUMENT embeddings.
   7. Save       - to do: WRITE_TRUNCATE into doc_chunks.
   8. Verify     - to do: counts per document and probe searches.
@@ -62,6 +68,13 @@ LAYOUT_PARSER_TYPE = "LAYOUT_PARSER_PROCESSOR"
 # Below this, a "successful" parse is treated as empty. Measured 2026-11-29: the shortest real
 # document has 856 characters; the PDF's info table alone has ~145-180 (and holds the doc ID).
 MIN_TEXT_CHARS = 400
+TABLE_LINE = re.compile(r"^\s*\|")          # a Markdown table row: the PDF's information table
+HEADING = re.compile(r"^(#{2,}) (.+)$")      # a section heading of level 2 or deeper: "## ...", "### ..."
+
+# Labels copied from the register onto every chunk (search filters on them). Never read from the PDF text.
+CHUNK_LABELS = ("doc_key", "doc_id", "version", "status", "doc_type", "title", "exception_type", "owner",
+                "effective_date", "incident_date", "warehouse_id", "carrier", "region",
+                "root_cause_category", "severity")
 
 
 # -----------------------------------------------------------------------------
@@ -466,6 +479,155 @@ def quality_gate(register: list[dict], parsed: dict[str, dict]) -> None:
 
 
 # -----------------------------------------------------------------------------
+# 5. Chunks
+# -----------------------------------------------------------------------------
+
+def clean_text(text: str) -> str:
+    """The parser's text without the information table, and without runs of blank lines.
+
+    Only table lines ABOVE the "# title" are dropped: the PDF's information table always sits
+    there (and repeats the register, sometimes garbled). A table in the body is real content
+    and stays. With no title line, nothing is dropped.
+    """
+    lines = text.splitlines()
+
+    # a. Drop the information table: table rows before the first "# " title line.
+    title_at = next((i for i, line in enumerate(lines) if line.startswith("# ")), 0)
+    lines = [line for i, line in enumerate(lines) if not (i < title_at and TABLE_LINE.match(line))]
+
+    # b. Squeeze 3+ newlines down to one blank line, then trim the ends.
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def split_sections(text: str, fallback_title: str) -> tuple[str, list[tuple[str, str]]]:
+    """(title line, [(section label, section text), ...]) from one cleaned document.
+
+    Splits at every heading of level 2 or deeper, and keeps the headings above each piece:
+    a "### Credit hold" under "## Checks" becomes the section "Checks > Credit hold", whose
+    text starts with "## Checks" then "### Credit hold". So a subsection never loses its
+    context, and a heading the parser got one level wrong (PM-2026-004's "### Fix") still
+    gets its own section.
+
+    The title is the first line starting with "# " (one #); if there is none, "# " + fallback_title.
+    Text before the first heading is the section "Introduction". No headings at all -> one section.
+    A heading with no text of its own (directly followed by a deeper heading) is not a section;
+    it appears as the parent of the ones below it.
+    """
+    lines = text.splitlines()
+    title = next((line for line in lines if line.startswith("# ")), None)
+    if title is None:
+        title = f"# {fallback_title}"
+    else:
+        lines.remove(title)                          # the title goes on top of every chunk later, not in a section
+
+    sections: list[tuple[str, str]] = []
+    stack: list[tuple[int, str]] = []                # open headings, outermost first: (level, heading line)
+    body: list[str] = []                             # lines of the piece being collected
+
+    def save() -> None:
+        """Close the current piece: keep it if it has text of its own."""
+        if not "\n".join(body).strip():
+            return
+        if not stack:                                # text before any heading
+            sections.append(("Introduction", "\n".join(body).strip()))
+            return
+        label = " > ".join(HEADING.match(line).group(2).strip() for _, line in stack)
+        sections.append((label, "\n".join([line for _, line in stack] + body).strip()))
+
+    for line in lines:
+        match = HEADING.match(line)
+        if not match:
+            body.append(line)
+            continue
+        save()                                       # the previous piece ends where this heading starts
+        body = []
+        level = len(match.group(1))
+        while stack and stack[-1][0] >= level:       # close open headings at this level or deeper
+            stack.pop()
+        stack.append((level, line))
+    save()                                           # the last piece
+
+    # No headings at all: one section, named after the title.
+    if len(sections) == 1 and sections[0][0] == "Introduction":
+        sections = [(title[2:].strip(), sections[0][1])]
+    return title, sections
+
+
+def build_chunks(register: list[dict], sources: dict, parsed: dict) -> list[dict]:
+    """One row per section, for every registered document: text + labels from the register + provenance.
+
+    Pure Python: works from the cached parses, so changing the split rule never re-parses.
+    Each chunk's text starts with the document title, then its section's headings, then the
+    section itself, so a chunk read on its own still says which document and section it is.
+    """
+    chunks = []
+    for row in register:
+        key = row["doc_key"]
+        source = sources[key]
+
+        # a. The parser's text, without the information table.
+        text = clean_text("\n".join(chunk_texts(parsed[key])))
+
+        # b. Title + sections (each with its parent headings); the register's title if the parser lost it.
+        title, sections = split_sections(text, row["title"])
+
+        # c. One chunk per section.
+        for index, (label, section_text) in enumerate(sections, start=1):
+            chunk_text = f"{title}\n\n{section_text}"
+            chunks.append({
+                "chunk_id": f"{key}#{index}",
+                "chunk_index": index,
+                "section": label,                                   # e.g. "Checks" or "Root cause > Fix"
+                "text": chunk_text,
+                "chars": len(chunk_text),
+                **{name: row.get(name) for name in CHUNK_LABELS},   # from the register, never the PDF
+                # provenance: which exact file and parser produced it
+                "source_uri": source["uri"],
+                "source_md5": source["md5"],
+                "source_generation": source["generation"],
+                "processor_version": config.DOCUMENT_AI_PROCESSOR_VERSION,
+            })
+    return chunks
+
+
+def summarize_chunks(register: list[dict], chunks: list[dict]) -> None:
+    """Step 5's check: every registered document produced at least one chunk, with unique IDs.
+
+    Logs one line per document (its sections) and the total. A document with no chunks
+    would silently drop out of search once step 7 replaces doc_chunks, so it stops the run.
+    """
+    problems = []
+
+    # a. Chunks per document, in register order.
+    by_doc: dict[str, list[dict]] = {row["doc_key"]: [] for row in register}
+    for chunk in chunks:
+        by_doc.setdefault(chunk["doc_key"], []).append(chunk)
+
+    # b. Every registered document has chunks; no chunk belongs to an unregistered one.
+    for key, doc_chunks in by_doc.items():
+        if not doc_chunks:
+            problems.append(f"{key}: no chunks (no text left after cleaning, or no sections found)")
+    registered = {row["doc_key"] for row in register}
+    for key in sorted(set(by_doc) - registered):
+        problems.append(f"{key}: chunks for a document that isn't in the register")
+
+    # c. Chunk IDs are unique (they become the table's key in step 7).
+    ids = [chunk["chunk_id"] for chunk in chunks]
+    for chunk_id in sorted({i for i in ids if ids.count(i) > 1}):
+        problems.append(f"{chunk_id}: chunk ID used {ids.count(chunk_id)} times")
+
+    if problems:
+        fail(f"{len(problems)} problem(s) building chunks:\n  - " + "\n  - ".join(problems))
+
+    # d. One line per document, then the total.
+    for key, doc_chunks in by_doc.items():
+        log("chunks", f"{key:18} {len(doc_chunks)}  {', '.join(c['section'] for c in doc_chunks)}")
+    sizes = [chunk["chars"] for chunk in chunks]
+    log("ok", f"{len(chunks)} chunks from {len(by_doc)} documents "
+              f"({min(sizes)}-{max(sizes)} characters each)")
+
+
+# -----------------------------------------------------------------------------
 
 def main() -> None:
     from google.cloud import bigquery, storage
@@ -491,6 +653,10 @@ def main() -> None:
     log("step", "4. parse")
     parsed = parse_all(docai, version_name, register, sources)     # {doc_key: Document AI result}
     quality_gate(register, parsed)                                 # before anything else is paid for
+
+    log("step", "5. chunks")
+    chunks = build_chunks(register, sources, parsed)               # one per section; steps 6-7 use them
+    summarize_chunks(register, chunks)
 
 
 if __name__ == "__main__":
