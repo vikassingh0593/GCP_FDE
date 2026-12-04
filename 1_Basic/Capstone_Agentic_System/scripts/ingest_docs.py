@@ -4,7 +4,7 @@ Run from Capstone_Agentic_System/, after `python -m scripts.load_data`:
 
     python -m scripts.ingest_docs
 
-Steps (built one at a time; the ones marked "to do" aren't written yet):
+Steps:
   1. Register   - read document_register from BigQuery (loaded by load_data).
                   It is the work list (only registered documents are ingested)
                   and the source of every chunk's labels (doc_id, version,
@@ -41,8 +41,16 @@ Steps (built one at a time; the ones marked "to do" aren't written yet):
                   embeddings/ by text + model + dimension + task type, so a
                   rerun embeds only new or changed chunks. Every vector is
                   checked (present, right length, not all zeros).
-  7. Save       - to do: WRITE_TRUNCATE into doc_chunks.
-  8. Verify     - to do: counts per document and probe searches.
+  7. Save       - every chunk becomes one row of doc_chunks (fixed schema: text,
+                  register labels, provenance, the vector as REPEATED FLOAT64),
+                  loaded with WRITE_TRUNCATE: one job that fully succeeds or
+                  fully fails, so search never sees half an index.
+  8. Verify     - the table holds exactly what was written (row count, chunks per
+                  document, every vector the right length), then probe searches
+                  with BigQuery VECTOR_SEARCH, filtered to the register's current
+                  versions as search will be: a paraphrase, an exact code, the
+                  scanned (OCR) document, and the superseded runbook version
+                  never coming back.
 
 Both versions of a document are ingested (current and superseded): search keeps
 only the register's current versions at question time, and the superseded one
@@ -79,6 +87,49 @@ HEADING = re.compile(r"^(#{2,}) (.+)$")      # a section heading of level 2 or d
 
 # Labels copied from the register onto every chunk (search filters on them). Never read from the PDF text.
 EMBED_DIR = config.CACHE_DIR / "embeddings"     # one small JSON file per vector
+
+# doc_chunks, column by column: (name, type, mode, description). The table is replaced as a whole.
+CHUNKS_SCHEMA = [
+    ("chunk_id", "STRING", "REQUIRED", "doc_key#n: one row per section"),
+    ("chunk_index", "INT64", "REQUIRED", "Section order in the document, from 1"),
+    ("section", "STRING", "REQUIRED", "Section label with its parent headings, e.g. 'Root cause > Fix'"),
+    ("text", "STRING", "REQUIRED", "Title + section headings + section text: what was embedded"),
+    ("chars", "INT64", "REQUIRED", "Length of text"),
+    ("doc_key", "STRING", "REQUIRED", "doc_id@vversion: search keeps only the register's current keys"),
+    ("doc_id", "STRING", "REQUIRED", "From the register"),
+    ("version", "STRING", "REQUIRED", "From the register"),
+    ("status", "STRING", "REQUIRED", "Register status at ingest time (a snapshot: search reads the register)"),
+    ("doc_type", "STRING", "REQUIRED", "runbook | postmortem"),
+    ("title", "STRING", "REQUIRED", "From the register"),
+    ("exception_type", "STRING", "NULLABLE", "From the register"),
+    ("owner", "STRING", "NULLABLE", "From the register (runbooks)"),
+    ("effective_date", "DATE", "NULLABLE", "From the register (runbooks)"),
+    ("incident_date", "DATE", "NULLABLE", "From the register (postmortems)"),
+    ("warehouse_id", "STRING", "NULLABLE", "From the register"),
+    ("carrier", "STRING", "NULLABLE", "From the register"),
+    ("region", "STRING", "NULLABLE", "From the register (postmortems)"),
+    ("root_cause_category", "STRING", "NULLABLE", "From the register (postmortems)"),
+    ("severity", "STRING", "NULLABLE", "From the register (postmortems)"),
+    ("source_uri", "STRING", "REQUIRED", "gs:// path of the parsed PDF"),
+    ("source_md5", "STRING", "REQUIRED", "MD5 (base64, as Cloud Storage reports it) of the parsed PDF"),
+    ("source_generation", "INT64", "REQUIRED", "Cloud Storage generation of the parsed PDF"),
+    ("processor_version", "STRING", "REQUIRED", "Document AI Layout Parser version"),
+    ("embedding_model", "STRING", "REQUIRED", "Model that made the vector"),
+    ("embedding_dimension", "INT64", "REQUIRED", "Length of the vector"),
+    ("embedding", "FLOAT64", "REPEATED", "RETRIEVAL_DOCUMENT vector"),
+    ("ingested_at", "TIMESTAMP", "REQUIRED", "When this run wrote the table"),
+]
+
+# Step 8 probes: (name, question, expected doc_key in the top PROBE_TOP_K).
+PROBE_TOP_K = 5
+PROBES = [
+    ("paraphrase", "Stock is on the shelf but held for other customers' orders. What do we do?", "RB-ALLOC-002@v3"),
+    ("exact code", "WX-HOLD", "RB-CAR-003@v4"),
+    ("OCR (scanned PDF)", "risk rule update put repeat cash-on-delivery customers on credit hold", "PM-2025-052@v1"),
+]
+# The superseded version must never come back once search keeps only the register's current versions.
+SUPERSEDED_PROBE = ("superseded never returned", "can the warehouse lead release reservations older than 24 hours",
+                    "RB-ALLOC-002@v2")
 
 CHUNK_LABELS = ("doc_key", "doc_id", "version", "status", "doc_type", "title", "exception_type", "owner",
                 "effective_date", "incident_date", "warehouse_id", "carrier", "region",
@@ -705,10 +756,148 @@ def check_embeddings(chunks: list[dict]) -> None:
 
 
 # -----------------------------------------------------------------------------
+# 7. Save
+# -----------------------------------------------------------------------------
+
+def chunk_rows(chunks: list[dict]) -> list[dict]:
+    """The chunks as table rows: only the schema's columns, dates as text, one shared ingest time.
+
+    Pure Python, so the rows can be checked before anything is written.
+    """
+    columns = [name for name, *_ in CHUNKS_SCHEMA]
+    ingested_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    rows = []
+    for chunk in chunks:
+        row = {name: chunk.get(name) for name in columns if name != "ingested_at"}
+        for name in ("effective_date", "incident_date"):
+            if hasattr(row[name], "isoformat"):            # a date from BigQuery -> "2026-02-15"
+                row[name] = row[name].isoformat()
+        row["ingested_at"] = ingested_at
+        rows.append(row)
+    return rows
+
+
+def save_chunks(bq, rows: list[dict]) -> str:
+    """Replace doc_chunks with these rows in one load job (WRITE_TRUNCATE). Returns the table id.
+
+    One job that fully succeeds or fully fails: search never sees a half-written index, and
+    a failed load leaves the previous index in place.
+    """
+    from google.cloud import bigquery
+
+    table = config.table_id(config.BQ_DOC_CHUNKS_TABLE)
+    job = bq.load_table_from_json(rows, table, job_config=bigquery.LoadJobConfig(
+        schema=[bigquery.SchemaField(n, t, mode=m, description=d) for n, t, m, d in CHUNKS_SCHEMA],
+        write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        destination_table_description="Runbook and postmortem chunks with embeddings (scripts/ingest_docs.py). "
+                                      "Search keeps only the register's current doc_keys at question time."))
+    job.result()                                           # wait; raises if BigQuery rejected the load
+    log("load", f"{table}: {job.output_rows} rows (job {job.job_id})")
+    return table
+
+
+# -----------------------------------------------------------------------------
+# 8. Verify
+# -----------------------------------------------------------------------------
+
+DISTANCE_TYPES = ("COSINE", "DOT_PRODUCT", "EUCLIDEAN")    # what BigQuery VECTOR_SEARCH supports
+
+
+def vector_search(bq, question: str, doc_keys: list[str] | None = None, top_k: int = PROBE_TOP_K,
+                  distance_type: str = "COSINE", query_vector: list[float] | None = None) -> list[dict]:
+    """The top_k chunks closest to a question, with BigQuery VECTOR_SEARCH (cosine by default).
+
+    doc_keys limits the search to those documents (e.g. the register's current versions); None
+    searches everything. The filter is an array parameter, not a JOIN: VECTOR_SEARCH rejects a
+    JOIN in its base query. query_vector skips embedding the question again (evaluations compare
+    several distance types on the same question).
+    """
+    from google.cloud import bigquery
+    from orchestrator.retrieval import embeddings
+
+    if distance_type not in DISTANCE_TYPES:
+        raise ValueError(f"distance_type must be one of {DISTANCE_TYPES}, got {distance_type!r}")
+    table = config.table_id(config.BQ_DOC_CHUNKS_TABLE)
+    where = "WHERE doc_key IN UNNEST(@doc_keys)" if doc_keys is not None else ""
+    sql = f"""
+        SELECT base.chunk_id, base.doc_key, base.section, distance
+        FROM VECTOR_SEARCH(
+          (SELECT chunk_id, doc_key, section, embedding FROM `{table}` {where}),
+          'embedding',
+          (SELECT @query AS embedding),
+          top_k => {int(top_k)},
+          distance_type => '{distance_type}')
+        ORDER BY distance"""
+    vector = query_vector if query_vector is not None else embeddings.embed(question, embeddings.QUERY)
+    params = [bigquery.ArrayQueryParameter("query", "FLOAT64", vector)]
+    if doc_keys is not None:
+        params.append(bigquery.ArrayQueryParameter("doc_keys", "STRING", doc_keys))
+    return [dict(r) for r in bq.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result()]
+
+
+def verify(bq, register: list[dict], rows: list[dict]) -> None:
+    """The table holds what was written, and search finds what it should. Lists every problem at once."""
+    from google.cloud import bigquery
+
+    problems = []
+    table = config.table_id(config.BQ_DOC_CHUNKS_TABLE)
+
+    # a. Row count, chunks per document and vector lengths, as BigQuery sees them.
+    stored = {r["doc_key"]: dict(r) for r in bq.query(f"""
+        SELECT doc_key, COUNT(*) AS chunks,
+               MIN(ARRAY_LENGTH(embedding)) AS min_dim, MAX(ARRAY_LENGTH(embedding)) AS max_dim
+        FROM `{table}` GROUP BY doc_key""").result()}
+    total = sum(s["chunks"] for s in stored.values())
+    log("ok" if total == len(rows) else "FAIL", f"{config.BQ_DOC_CHUNKS_TABLE}: {total} rows (wrote {len(rows)})")
+    if total != len(rows):
+        problems.append(f"the table has {total} rows, {len(rows)} were written")
+
+    written: dict[str, int] = {}
+    for row in rows:
+        written[row["doc_key"]] = written.get(row["doc_key"], 0) + 1
+    for doc in register:
+        key = doc["doc_key"]
+        got = stored.get(key, {}).get("chunks", 0)
+        if got != written.get(key, 0):
+            problems.append(f"{key}: {got} chunks in the table, {written.get(key, 0)} written")
+    bad_dims = sorted(k for k, s in stored.items()
+                      if s["min_dim"] != config.EMBEDDING_DIMENSION or s["max_dim"] != config.EMBEDDING_DIMENSION)
+    if bad_dims:
+        problems.append(f"vectors of the wrong length for: {', '.join(bad_dims)}")
+    if not problems:
+        log("ok", f"every registered document has its chunks ({len(register)}), "
+                  f"every vector has {config.EMBEDDING_DIMENSION} numbers")
+
+    # b. Probe searches, limited to the register's current versions, as search will be.
+    current = [doc["doc_key"] for doc in register if doc["status"] == "current"]
+    for name, question, expected in PROBES:
+        found = [hit["doc_key"] for hit in vector_search(bq, question, current)]
+        rank = found.index(expected) + 1 if expected in found else None
+        log("ok" if rank else "FAIL", f"probe {name:18} -> {expected} at rank {rank or '-'}  {found}")
+        if not rank:
+            problems.append(f"probe '{name}' didn't return {expected} in the top {PROBE_TOP_K}")
+
+    # c. The superseded version: never returned with the filter. Without the filter it should
+    #    show up, which proves the filter is what keeps it out (not luck).
+    name, question, superseded = SUPERSEDED_PROBE
+    filtered = [hit["doc_key"] for hit in vector_search(bq, question, current)]
+    unfiltered = [hit["doc_key"] for hit in vector_search(bq, question, None)]
+    if superseded in filtered:
+        problems.append(f"superseded {superseded} came back although search keeps only current versions")
+    log("FAIL" if superseded in filtered else "ok",
+        f"probe {name:18} -> {superseded} {'RETURNED' if superseded in filtered else 'not returned'}"
+        f" (without the filter: {'returned' if superseded in unfiltered else 'not in the top ' + str(PROBE_TOP_K)})")
+
+    if problems:
+        fail(f"{len(problems)} verification problem(s):\n  - " + "\n  - ".join(problems))
+
+
+# -----------------------------------------------------------------------------
 
 def main() -> None:
     from google.cloud import bigquery, storage
 
+    started = time.monotonic()
     print(f"project {config.PROJECT_ID} | dataset {config.BQ_DATASET} | bucket gs://{config.GCS_BUCKET}\n")
     bq = bigquery.Client(project=config.PROJECT_ID, location=config.BIGQUERY_LOCATION)
     gcs = storage.Client(project=config.PROJECT_ID)
@@ -738,6 +927,16 @@ def main() -> None:
     log("step", "6. embed")
     embed_chunks(chunks)                                           # adds the vectors to the chunks
     check_embeddings(chunks)                                       # before step 7 saves anything
+
+    log("step", "7. save")
+    rows = chunk_rows(chunks)
+    save_chunks(bq, rows)                                          # replaces doc_chunks in one job
+
+    log("step", "8. verify")
+    verify(bq, register, rows)
+
+    print(f"\nINGEST COMPLETE in {time.monotonic() - started:.1f}s: {len(rows)} chunks from "
+          f"{len(register)} documents in {config.table_id(config.BQ_DOC_CHUNKS_TABLE)}")
 
 
 if __name__ == "__main__":
