@@ -34,7 +34,13 @@ Steps (built one at a time; the ones marked "to do" aren't written yet):
                   and the document title. Labels come from the register,
                   never the PDF; provenance (uri, MD5, generation, parser
                   version) is kept. Pure Python, from the cached parses.
-  6. Embed      - to do: RETRIEVAL_DOCUMENT embeddings.
+  6. Embed      - each chunk's text becomes a vector (gemini-embedding-001, 768
+                  dimensions, task type RETRIEVAL_DOCUMENT) through the shared
+                  orchestrator/retrieval/embeddings.py, the same code search
+                  uses for questions. Vectors are cached in output/cache/
+                  embeddings/ by text + model + dimension + task type, so a
+                  rerun embeds only new or changed chunks. Every vector is
+                  checked (present, right length, not all zeros).
   7. Save       - to do: WRITE_TRUNCATE into doc_chunks.
   8. Verify     - to do: counts per document and probe searches.
 
@@ -72,6 +78,8 @@ TABLE_LINE = re.compile(r"^\s*\|")          # a Markdown table row: the PDF's in
 HEADING = re.compile(r"^(#{2,}) (.+)$")      # a section heading of level 2 or deeper: "## ...", "### ..."
 
 # Labels copied from the register onto every chunk (search filters on them). Never read from the PDF text.
+EMBED_DIR = config.CACHE_DIR / "embeddings"     # one small JSON file per vector
+
 CHUNK_LABELS = ("doc_key", "doc_id", "version", "status", "doc_type", "title", "exception_type", "owner",
                 "effective_date", "incident_date", "warehouse_id", "carrier", "region",
                 "root_cause_category", "severity")
@@ -628,6 +636,75 @@ def summarize_chunks(register: list[dict], chunks: list[dict]) -> None:
 
 
 # -----------------------------------------------------------------------------
+# 6. Embed
+# -----------------------------------------------------------------------------
+
+def embedding_cache_path(text: str):
+    """output/cache/embeddings/<key>.json: the key covers everything that changes the vector."""
+    from orchestrator.retrieval import embeddings
+
+    # The text itself is the content here, like the MD5 was for the parse.
+    settings = f"{config.EMBEDDING_MODEL}|{config.EMBEDDING_DIMENSION}|{embeddings.DOCUMENT}"
+    key = hashlib.sha256(f"{settings}|{text}".encode("utf-8")).hexdigest()[:24]
+    return EMBED_DIR / f"{key}.json"
+
+
+def embed_chunks(chunks: list[dict]) -> None:
+    """Add "embedding", "embedding_model" and "embedding_dimension" to every chunk (in place).
+
+    Cached by text + model + dimension + task type: a rerun embeds nothing unless a chunk changed.
+    """
+    from orchestrator.retrieval import embeddings
+
+    new, reused = 0, 0
+    for chunk in chunks:
+        path = embedding_cache_path(chunk["text"])
+
+        # a. Cached: read the vector back, no call.
+        if path.exists():
+            with open(path, "r", encoding="utf-8") as f:
+                vector = json.load(f)
+            reused += 1
+
+        # b. Otherwise embed it (a failure stops the run, naming the chunk) and save it.
+        else:
+            try:
+                vector = embeddings.embed(chunk["text"], embeddings.DOCUMENT)
+            except Exception as exc:
+                fail(f"could not embed {chunk['chunk_id']}: {exc}")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(vector, f)
+            new += 1
+
+        # c. Attach it, with the model and dimension it was made with (search compares like with like).
+        chunk["embedding"] = vector
+        chunk["embedding_model"] = config.EMBEDDING_MODEL
+        chunk["embedding_dimension"] = config.EMBEDDING_DIMENSION
+
+    # d. One summary line.
+    log("ok", f"{len(chunks)} chunks embedded ({new} new, {reused} from the cache), "
+              f"{config.EMBEDDING_MODEL} at {config.EMBEDDING_DIMENSION} dimensions")
+
+
+def check_embeddings(chunks: list[dict]) -> None:
+    """Every chunk has a vector of the right length, with real numbers (before step 7 saves them)."""
+    problems = []
+    for chunk in chunks:
+        vector = chunk.get("embedding")
+        if vector is None:
+            problems.append(f"{chunk['chunk_id']}: missing embedding")
+        elif len(vector) != config.EMBEDDING_DIMENSION:
+            problems.append(f"{chunk['chunk_id']}: embedding has {len(vector)} values, "
+                            f"expected {config.EMBEDDING_DIMENSION}")
+        elif all(v == 0 for v in vector):
+            problems.append(f"{chunk['chunk_id']}: embedding is all zeros")
+
+    if problems:
+        fail(f"{len(problems)} chunk(s) have a bad embedding:\n  - " + "\n  - ".join(problems))
+
+
+# -----------------------------------------------------------------------------
 
 def main() -> None:
     from google.cloud import bigquery, storage
@@ -657,6 +734,10 @@ def main() -> None:
     log("step", "5. chunks")
     chunks = build_chunks(register, sources, parsed)               # one per section; steps 6-7 use them
     summarize_chunks(register, chunks)
+
+    log("step", "6. embed")
+    embed_chunks(chunks)                                           # adds the vectors to the chunks
+    check_embeddings(chunks)                                       # before step 7 saves anything
 
 
 if __name__ == "__main__":
