@@ -5,6 +5,7 @@ Run from Capstone_Agentic_System/, after `python -m scripts.ingest_docs`:
     python -m evals.retrieval_eval                       # cosine (what search uses)
     python -m evals.retrieval_eval --distance all        # compare COSINE, DOT_PRODUCT, EUCLIDEAN
     python -m evals.retrieval_eval --top-k 10
+    python -m evals.retrieval_eval --ablation            # search: baseline, then each fix on top
 
 The answer key is data/golden_questions.jsonl: the exact-ID and paraphrase cases (10), each with
 the documents that must come back (expected_docs) and the ones that must never come back
@@ -16,6 +17,10 @@ Metrics, over the questions:
   hit@k   the right document is in the top k
   MRR     mean of 1/rank (0 when not found): how high, on average
   leaks   questions that returned a forbidden document; must be 0
+
+--ablation runs orchestrator/retrieval/search.py in four configurations, each adding one fix:
+the baseline (vector only, top 5 chunks), + fetch 20 and group by document, + lexical leg (RRF),
++ rerank (with the relevance threshold). A fix is kept only if it beats the row above it.
 
 An expected document without a version ("RB-CAR-003") matches any version; with one
 ("RB-ALLOC-002@v3") only that version. Results are a measurement, not a gate: write the
@@ -84,13 +89,35 @@ def evaluate(bq, cases: list[dict], current: list[str], vectors: dict[str, list[
     return results
 
 
+ABLATION = [   # (name, search() switches): each row adds one fix to the row above
+    ("0 baseline: vector, top 5 chunks", {"lexical": False, "use_rerank": False, "group": False}),
+    ("1 + fetch 20, group by document", {"lexical": False, "use_rerank": False, "group": True}),
+    ("2 + lexical leg (RRF)", {"lexical": True, "use_rerank": False, "group": True}),
+    ("3 + rerank (min relevance)", {"lexical": True, "use_rerank": True, "group": True}),
+]
+
+
+def evaluate_search(cases: list[dict], vectors: dict[str, list[float]], switches: dict, top_n: int) -> list[dict]:
+    """Every case through search.search() with one configuration; the question vectors are reused."""
+    from orchestrator.retrieval import search
+
+    results = []
+    for case in cases:
+        out = search.search(case["question"], top_n=top_n, query_vector=vectors[case["id"]], **switches)
+        docs = list(dict.fromkeys(doc["doc_key"] for doc in out["documents"]))
+        result = score(case, docs)
+        result["note"] = "abstained" if out["abstained"] else ("degraded" if out["degraded"] else "")
+        results.append(result)
+    return results
+
+
 def report(distance_type: str, top_k: int, results: list[dict]) -> dict:
     """One line per question, then the summary line. Returns the summary."""
-    print(f"\n{distance_type}, top {top_k} chunks")
+    print(f"\n{distance_type}, top {top_k}")
     for r in results:
         mark = "LEAK" if r["leaked"] else ("ok" if r["rank"] == 1 else ("low" if r["rank"] else "MISS"))
         print(f"  {r['id']:4} {r['category']:10} rank {r['rank'] or '-':>2}  {mark:4}  {r['docs']}"
-              + (f"  leaked {r['leaked']}" if r["leaked"] else ""))
+              + (f"  leaked {r['leaked']}" if r["leaked"] else "") + (f"  ({r['note']})" if r.get("note") else ""))
     s = summarize(results)
     log("ok" if s["leaks"] == 0 else "FAIL",
         f"{distance_type}: hit@1 {s['hit@1']:.2f}, hit@{top_k} {s['hit@k']:.2f}, MRR {s['mrr']:.3f}, "
@@ -104,7 +131,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Score retrieval on the golden exact-ID and paraphrase questions.")
     parser.add_argument("--distance", default="COSINE", choices=[*DISTANCE_TYPES, "all"],
                         help="distance type for VECTOR_SEARCH, or 'all' to compare them (default COSINE)")
-    parser.add_argument("--top-k", type=int, default=5, help="chunks fetched per question (default 5)")
+    parser.add_argument("--top-k", type=int, default=5, help="chunks (or documents, with --ablation) per question")
+    parser.add_argument("--ablation", action="store_true",
+                        help="run search.search(): the baseline, then each fix on top of the one before")
     args = parser.parse_args()
 
     bq = bigquery_client()
@@ -117,14 +146,19 @@ def main() -> None:
     log("ok", f"{len(cases)} questions ({', '.join(CATEGORIES)}), {len(current)} current documents searched")
 
     summaries = {}
-    for distance_type in (DISTANCE_TYPES if args.distance == "all" else (args.distance,)):
-        summaries[distance_type] = report(distance_type, args.top_k,
-                                          evaluate(bq, cases, current, vectors, distance_type, args.top_k))
+    if args.ablation:
+        for name, switches in ABLATION:
+            summaries[name] = report(name, args.top_k, evaluate_search(cases, vectors, switches, args.top_k))
+    else:
+        for distance_type in (DISTANCE_TYPES if args.distance == "all" else (args.distance,)):
+            summaries[distance_type] = report(distance_type, args.top_k,
+                                              evaluate(bq, cases, current, vectors, distance_type, args.top_k))
 
     if len(summaries) > 1:
-        print(f"\n{'distance':12} {'hit@1':>6} {'hit@' + str(args.top_k):>6} {'MRR':>6} {'leaks':>6}")
+        width = max(len(name) for name in summaries)
+        print(f"\n{'':{width}} {'hit@1':>6} {'hit@' + str(args.top_k):>6} {'MRR':>6} {'leaks':>6}")
         for name, s in summaries.items():
-            print(f"{name:12} {s['hit@1']:6.2f} {s['hit@k']:6.2f} {s['mrr']:6.3f} {s['leaks']:6}")
+            print(f"{name:{width}} {s['hit@1']:6.2f} {s['hit@k']:6.2f} {s['mrr']:6.3f} {s['leaks']:6}")
 
 
 if __name__ == "__main__":

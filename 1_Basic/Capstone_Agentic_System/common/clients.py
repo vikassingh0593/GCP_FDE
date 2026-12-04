@@ -20,6 +20,7 @@ from common import config
 _genai_clients: dict[str, object] = {}       # location -> Gemini client
 _bigquery = None
 _storage = None
+_rank = None
 
 
 def _refuse_offline(what: str) -> None:
@@ -58,3 +59,14 @@ def storage_client():
 
         _storage = storage.Client(project=config.PROJECT_ID)
     return _storage
+
+
+def rank_client():
+    """The Vertex AI Ranking API client (Discovery Engine), used by search to rerank candidates."""
+    global _rank
+    if _rank is None:
+        _refuse_offline("Ranking API")
+        from google.cloud import discoveryengine_v1 as discoveryengine
+
+        _rank = discoveryengine.RankServiceClient()
+    return _rank
