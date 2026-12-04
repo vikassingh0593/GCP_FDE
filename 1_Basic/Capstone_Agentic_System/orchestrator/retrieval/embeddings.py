@@ -7,7 +7,8 @@ model places a question near the passage that answers it only when each side say
 Errors are raised, never fail(): this module also runs inside the agent later, and a running
 service must not exit the process. The caller (e.g. scripts/ingest_docs.py) decides what to do.
 
-The Gemini client comes from common/clients.py (one per process, per location).
+The Gemini client comes from common/clients.py (one per process, per location). Each call has
+a time limit (MODEL_TIMEOUT_SECONDS): a stalled request raises instead of waiting.
 """
 
 from __future__ import annotations
@@ -26,8 +27,10 @@ def embed(text: str, task_type: str) -> list[float]:
     response = genai_client(config.EMBEDDING_LOCATION).models.embed_content(
         model=config.EMBEDDING_MODEL,
         contents=text,
-        config=types.EmbedContentConfig(task_type=task_type,
-                                        output_dimensionality=config.EMBEDDING_DIMENSION))
+        config=types.EmbedContentConfig(
+            task_type=task_type,
+            output_dimensionality=config.EMBEDDING_DIMENSION,
+            http_options=types.HttpOptions(timeout=config.MODEL_TIMEOUT_SECONDS * 1000)))   # milliseconds
     vector = list(response.embeddings[0].values)
     if len(vector) != config.EMBEDDING_DIMENSION:                   # never store a wrong-size vector
         raise ValueError(f"embedding vector has {len(vector)} values, expected {config.EMBEDDING_DIMENSION}")

@@ -21,6 +21,9 @@ Rules for every leg:
     parameter: VECTOR_SEARCH rejects a JOIN). A superseded runbook can never come back.
   - Cosine distance is computed by BigQuery, next to the data (docs/evaluation.md).
   - Errors are raised, never fail(): this runs inside the agent.
+  - Every cloud call has a time limit (BigQuery 20 s, Ranking API 15 s, embedding
+    MODEL_TIMEOUT_SECONDS): a stalled request fails fast instead of waiting through the
+    client's own retries for ten minutes. A slow ranker degrades search; it never hangs it.
 
 The dense SQL matches scripts/ingest_docs.vector_search (step 8's probes); search keeps its own
 copy so the agent never imports the ingest script.
@@ -37,6 +40,8 @@ from common.clients import bigquery_client, rank_client
 FETCH_K = config.TOP_K        # chunks fetched per leg, before grouping (20)
 RRF_K = 60                    # the usual RRF constant: a rank r adds 1 / (RRF_K + r)
 REGISTER_TTL_SECONDS = 60     # how long the current-versions list is reused
+BIGQUERY_TIMEOUT_SECONDS = 20 # per query (same limit as orchestrator/tools/query.py)
+RANK_TIMEOUT_SECONDS = 15     # per Ranking API call; past it, search degrades to exact-code matches
 # An exact code or ID: PAY-H205, RB-CAR-003, WX-HOLD, ALLOC-E107, PM-2026-009. Case-sensitive on
 # purpose: upper-casing the question would turn ordinary words like "re-route" into "codes".
 CODE = re.compile(r"\b[A-Z]{2,}(?:-[A-Z0-9]+)+\b")
@@ -60,7 +65,7 @@ def current_doc_keys() -> list[str]:
     table = config.table_id(config.BQ_DOCUMENT_REGISTER_TABLE)
     rows = bigquery_client().query(f"""
         SELECT CONCAT(doc_id, '@v', version) AS doc_key FROM `{table}`
-        WHERE status = 'current' ORDER BY doc_key""").result()
+        WHERE status = 'current' ORDER BY doc_key""").result(timeout=BIGQUERY_TIMEOUT_SECONDS)
     keys = [row["doc_key"] for row in rows]
     if not keys:
         raise RuntimeError(f"{table} lists no current documents: nothing can be searched")
@@ -89,7 +94,8 @@ def dense_leg(query_vector: list[float], doc_keys: list[str], top_k: int = FETCH
         ORDER BY distance"""
     params = [bigquery.ArrayQueryParameter("query", "FLOAT64", query_vector),
               bigquery.ArrayQueryParameter("doc_keys", "STRING", doc_keys)]
-    rows = bigquery_client().query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result()
+    rows = bigquery_client().query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result(
+        timeout=BIGQUERY_TIMEOUT_SECONDS)
     return [dict(row) for row in rows]
 
 
@@ -122,7 +128,8 @@ def lexical_leg(codes: list[str], doc_keys: list[str], top_k: int = FETCH_K) -> 
         LIMIT {int(top_k)}"""
     params = [bigquery.ArrayQueryParameter("codes", "STRING", codes),
               bigquery.ArrayQueryParameter("doc_keys", "STRING", doc_keys)]
-    rows = bigquery_client().query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result()
+    rows = bigquery_client().query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result(
+        timeout=BIGQUERY_TIMEOUT_SECONDS)
     return [dict(row) for row in rows]
 
 
@@ -176,7 +183,8 @@ def rerank(question: str, candidates: list[dict]) -> list[dict]:
         query=question,
         records=[discoveryengine.RankingRecord(id=c["chunk_id"], title=f"{c['title']} | {c['section']}",
                                                content=c["text"][:4000]) for c in candidates])
-    scores = {record.id: float(record.score) for record in client.rank(request=request).records}
+    response = client.rank(request=request, timeout=RANK_TIMEOUT_SECONDS)
+    scores = {record.id: float(record.score) for record in response.records}
     ranked = [dict(c, relevance=round(scores[c["chunk_id"]], 4)) for c in candidates if c["chunk_id"] in scores]
     return sorted(ranked, key=lambda c: (-c["relevance"], c["chunk_id"]))
 
