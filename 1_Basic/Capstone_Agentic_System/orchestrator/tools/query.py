@@ -35,6 +35,23 @@ def table(name: str) -> str:
     return config.table_id(config.OPERATIONAL_TABLES[name])
 
 
+def param(name: str, value, kind: str = "STRING"):
+    """One named query parameter: param("order_id", "ORD-78421") for @order_id in the SQL."""
+    from google.cloud import bigquery
+
+    return bigquery.ScalarQueryParameter(name, kind, value)
+
+
+def table_loaded_at(name: str, source: str):
+    """When an operational table was last written (its last load): the watermark for a feed whose
+    rows carry no received time (warehouse events, change log). Raises QueryFailed like run_query."""
+    rows = run_query(f"""
+        SELECT TIMESTAMP_MILLIS(last_modified_time) AS loaded_at
+        FROM `{config.PROJECT_ID}.{config.BQ_DATASET}.__TABLES__`
+        WHERE table_id = @table""", [param("table", config.OPERATIONAL_TABLES[name])], source)
+    return rows[0]["loaded_at"] if rows else None
+
+
 def run_query(sql: str, params: list, source: str) -> list[dict]:
     """Rows as plain dicts. On any failure raise QueryFailed carrying the result to return.
 
