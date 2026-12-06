@@ -199,7 +199,7 @@ Step names are platform-agnostic. The GCP service is in (brackets). The table un
   - S2 use a verified query if one exists, otherwise the model writes the SQL;
   - S3 code check (SELECT only, allowed objects);
   - S4 dry run with a cost cap;
-  - S5 bounded repair;
+  - S5 bounded repair: the database's error goes back to the model to fix the query, with the attempts capped;
   - S6 run read-only on authorized views, with row and byte caps.
 - **G Relationships (graph):**
   - G1 find ontology entry points by meaning, then expand them through relationships and rules (bounded);
@@ -230,7 +230,7 @@ Step names are platform-agnostic. The GCP service is in (brackets). The table un
 | S2 Verified query or generate | BigQuery data agents (verified queries), Gemini | Genie trusted assets, Foundation Model APIs |
 | S3 Validate SQL | Agent code (e.g. sqlglot) | Agent code (e.g. sqlglot) |
 | S4 Dry run + cost gate | BigQuery dry run, `maximum_bytes_billed` | `EXPLAIN` on a SQL warehouse, warehouse timeouts |
-| S5 Bounded repair | Specialist agent (ADK `AgentTool`) | Agent loop with a step cap |
+| S5 Bounded repair | Specialist agent (ADK `AgentTool`); its evidence IDs added to the caller's run, and the reply after a good query written by code from the rows | Agent loop with a step cap |
 | S6 Controlled execution | BigQuery (read-only service account, authorized views, row-level security) | SQL warehouse (Unity Catalog grants, row filters, column masks) |
 | G1 Ontology retrieval | Vertex AI embeddings + ontology store | Foundation Model APIs + ontology table |
 | G2 Graph query generation | Gemini (GQL / Cypher) | Foundation Model APIs |
