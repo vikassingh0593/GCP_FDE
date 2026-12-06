@@ -14,7 +14,8 @@ from google.genai import types
 
 from common import config, results
 from orchestrator import answer_guard as guard
-from orchestrator.tools import escalation, query
+from common import bq
+from orchestrator.tools import escalation
 
 
 def r(tool, args, result):
@@ -118,18 +119,50 @@ def test_bypass_5_a_stale_comparison_proves_nothing():
     assert h["cause"] == "none"
 
 
-def test_a_fresh_consistent_comparison_is_kept():
-    runs = [order(warehouse="WH-BOM-01", status_reason_code="ALLOC-E107"), comparison("consistent_with_change")]
-    _, h, fixes = guard.check(answer("cause_named", "recent_change", "unknown"), runs, stopped=False)
+def test_a_fresh_consistent_comparison_with_stock_confirmed_is_kept():
+    runs = [order(warehouse="WH-BOM-01", status_reason_code="ALLOC-E107"), comparison("consistent_with_change"),
+            fulfil("yes")]
+    _, h, fixes = guard.check(answer("cause_named", "recent_change", "no_under_current_rule"), runs, stopped=False)
     assert h["cause"] == "recent_change" and fixes == []
 
 
-def test_bypass_6_a_follow_up_cause_needs_proof_somewhere():
-    _, h, _ = guard.check(answer("answer", "recent_change", "unknown"), [], stopped=False, previous_results=[])
-    assert h["cause"] == "none"
-    earlier = [order(warehouse="WH-BOM-01"), comparison("consistent_with_change")]
+def test_a_change_without_a_stock_check_is_not_a_cause():               # R02: the specialist was down
+    runs = [order(warehouse="WH-BOM-01", status_reason_code="ALLOC-E107"), comparison("consistent_with_change"),
+            fulfil(None, status="error")]
+    _, h, _ = guard.check(answer("partial", "recent_change", "unknown"), runs, stopped=False)
+    assert h["cause"] == "none" and h["outcome"] == "partial"
+
+
+def test_stock_there_under_alloc_e107_is_no_under_current_rule():        # A06 / A07
+    runs = [order(warehouse="WH-BOM-01", status_reason_code="ALLOC-E107"), fulfil("yes")]
+    _, h, _ = guard.check(answer("check_next", "none", "yes"), runs, stopped=False)
+    assert h["fulfilable"] == "no_under_current_rule"
+
+
+def test_an_answer_with_nothing_investigated_becomes_clarify():           # SI01
+    _, h, _ = guard.check(answer("answer", "none", "not_applicable"), [], stopped=False, previous_results=[])
+    assert h == {"outcome": "clarify", "cause": "none", "fulfilable": "not_applicable"}
+
+
+def test_bypass_6_a_follow_up_carries_no_cause():
+    earlier = [order(warehouse="WH-BOM-01"), comparison("consistent_with_change"), fulfil("yes")]
     _, h, _ = guard.check(answer("answer", "recent_change", "unknown"), [], stopped=False, previous_results=earlier)
-    assert h["cause"] == "recent_change"                         # proven in the session's last investigation
+    assert h["outcome"] == "answer" and h["cause"] == "none"     # the cause belongs to the investigation
+
+
+def test_cause_named_without_a_cause_and_a_failed_check():
+    healthy = order(status="SHIPPED", status_reason_code=None, overdue_hours=0)
+    _, h, _ = guard.check(answer("cause_named", "none", "not_applicable"), [healthy], stopped=False)
+    assert h["outcome"] == "no_problem"                                     # A09 / D03
+    broken = r("get_warehouse_events", {"warehouse_id": "WH-HYD-01"}, results.error("t", "timeout", "slow"))
+    _, h, _ = guard.check(answer("check_next", "none", "unknown"), [order(), broken], stopped=False)
+    assert h["outcome"] == "partial"                                        # A05: a check failed
+
+
+def test_stock_there_during_an_open_disruption_is_not_now():
+    runs = [order(warehouse="WH-HYD-01", status="PICKING"), warehouse("WH-HYD-01", ["WHE-1053"]), fulfil("yes")]
+    _, h, _ = guard.check(answer("cause_named", "warehouse_disruption", "yes"), runs, stopped=False)
+    assert h["fulfilable"] == "not_now" and h["cause"] == "warehouse_disruption"
 
 
 def carrier(code=None, has_pickup=True, fresh=True, order_id="ORD-78433"):
@@ -217,26 +250,70 @@ def request(*contents):
     return SimpleNamespace(contents=list(contents), config=types.GenerateContentConfig())
 
 
-def user(text):
-    return types.Content(role="user", parts=[types.Part(text=text)])
+def ok(data):
+    return {"status": "ok", "data": data}
 
 
-def test_a_message_naming_an_order_forces_get_order_first():
-    from orchestrator.order_exception_agent.agent import fresh_order_lookup
+SHIPPED_ORDER = {"order_id": "ORD-78433", "shipped": True, "status": "SHIPPED", "status_reason_code": None,
+                 "overdue_hours": 3, "warehouse_id": "WH-BLR-01"}
+E107_ORDER = {"order_id": "ORD-78450", "shipped": False, "status": "ALLOCATION_PENDING",
+              "status_reason_code": "ALLOC-E107", "overdue_hours": 2, "warehouse_id": "WH-BOM-01"}
 
-    req = request(user("Investigate ORD-78421 again"))
-    fresh_order_lookup(None, req)
-    cfg = req.config.tool_config.function_calling_config
-    assert cfg.mode == types.FunctionCallingConfigMode.ANY and cfg.allowed_function_names == ["get_order"]
 
-    done = request(user("Investigate ORD-78421"), types.Content(role="user", parts=[types.Part(
-        function_response=types.FunctionResponse(name="get_order", response={"status": "ok"}))]))
-    fresh_order_lookup(None, done)
-    assert done.config.tool_config is None                                   # already looked up this turn
+def test_routing_runs_the_checks_an_order_needs_with_their_arguments():
+    from orchestrator.order_exception_agent.agent import required_calls
 
-    procedure = request(user("What does PAY-H205 mean?"))
-    fresh_order_lookup(None, procedure)
-    assert procedure.config.tool_config is None
+    q, done, rounds = "Investigate ORD-78450", {}, []
+    replies = {"get_order": ok(E107_ORDER), "check_fulfilment": ok({"verdict": "yes"}),
+               "get_recent_changes": ok({"changes": [{"change_id": "CHG-2307", "scope": "ALL", "changed_at": "2026-12-06"},
+                                                     {"change_id": "CHG-2311", "scope": "WH-BOM-01", "changed_at": "2026-12-05"}]}),
+               "compare_before_after_change": ok({}), "search_knowledge": ok({})}
+    while calls := required_calls(q, done, None):
+        rounds.append(calls)
+        done.update({name: replies[name] for name, _ in calls})
+    assert rounds == [
+        [("get_order", {"order_id": "ORD-78450"})],
+        [("check_fulfilment", {"order_id": "ORD-78450"}), ("get_recent_changes", {"scope": "WH-BOM-01"}),
+         ("search_knowledge", {"question": "ALLOC-E107 allocation stock"})],
+        [("compare_before_after_change", {"change_id": "CHG-2311"})]]       # the warehouse's change, not "ALL"
+
+
+def test_routing_for_a_shipped_order_a_follow_up_and_a_procedure_question():
+    from orchestrator.order_exception_agent.agent import required_calls
+
+    assert required_calls("Where is ORD-78433?", {"get_order": ok(SHIPPED_ORDER)}, None) == \
+        [("get_carrier_events", {"order_id": "ORD-78433"})]                 # the search waits for the carrier code
+    after_carrier = {"get_order": ok(SHIPPED_ORDER), "get_carrier_events": ok({"latest_exception_code": "WX-HOLD",
+                                                                              "has_pickup": True})}
+    assert required_calls("Where is ORD-78433?", after_carrier, None) == \
+        [("search_knowledge", {"question": "WX-HOLD carrier delay"})]
+    healthy = {**SHIPPED_ORDER, "overdue_hours": 0}
+    assert required_calls("Where is ORD-78433?", {"get_order": ok(healthy), "get_carrier_events": ok({})}, None) == []
+    assert required_calls("How many units are reserved?", {}, "ORD-78440") == \
+        [("check_fulfilment", {"order_id": "ORD-78440"})]                    # SI02: stock never from memory
+    assert required_calls("How many units are reserved?", {}, None) == []
+    assert required_calls("What does PAY-H205 mean?", {}, "ORD-78440") == []
+
+
+def test_the_routing_plugin_runs_checks_without_a_model_call_and_stops_when_tools_are_blocked():
+    from common.harness.context import RequestContext
+    from common.harness.plugin import HarnessPlugin
+    from common.harness.policy import ExecutionPolicy
+    from common.harness.trace import InvocationTrace
+    from orchestrator.order_exception_agent.agent import RoutingPlugin
+
+    harness = HarnessPlugin("t", set())
+    plugin = RoutingPlugin(harness)
+    trace = InvocationTrace("t", "inv-1", RequestContext.create("u"), ExecutionPolicy.from_config())
+    harness.active["inv-1"] = trace
+    ctx = SimpleNamespace(invocation_id="inv-1", state={})
+    req = request(types.Content(role="user", parts=[types.Part(text="Investigate ORD-78421 again")]))
+    response = asyncio.run(plugin.before_model_callback(callback_context=ctx, llm_request=req))
+    call = response.content.parts[0].function_call
+    assert (call.name, dict(call.args)) == ("get_order", {"order_id": "ORD-78421"})
+
+    trace.stop("TOOL_BUDGET_EXCEEDED", "x")
+    assert asyncio.run(plugin.before_model_callback(callback_context=ctx, llm_request=req)) is None
 
 
 # --- the whole loop: runtime + harness + guard + confirmation, scripted model -------------------
@@ -262,7 +339,7 @@ def runtime(monkeypatch, tmp_path):
             return []                                                      # no carrier events: no pickup
         return [shipped_row]
 
-    monkeypatch.setattr(query, "run_query", fake_query)
+    monkeypatch.setattr(bq, "run_query", fake_query)
     monkeypatch.setattr(escalation, "_ensure_table", lambda: None)
     from google.adk.sessions import InMemorySessionService
 
@@ -281,9 +358,9 @@ def esc_call(evidence):
 
 def run_escalation(rt, approve: bool):
     first_id = results.evidence_id("ORD", "ORD-78465")            # extracted_at None -> no source time
-    script = [{"name": "get_order", "args": {"order_id": "ORD-78465"}},
-              {"name": "get_carrier_events", "args": {"order_id": "ORD-78465"}},
-              esc_call([first_id]),
+    # get_order and get_carrier_events are run by the routing plugin, in code; the model only drafts
+    # the escalation and answers.
+    script = [esc_call([first_id]),
               f"OUTCOME: escalate\nCAUSE: none\nFULFILABLE: not_applicable\nANSWER: Conflict [{first_id}]."]
     rt.use_script(script)
 
@@ -321,9 +398,9 @@ def test_the_request_deadline_fires_while_a_sync_tool_is_still_running(runtime, 
         clock.sleep(3)                                     # a BigQuery call that hangs past the deadline
         return []
 
-    monkeypatch.setattr(query, "run_query", slow_query)
+    monkeypatch.setattr(bq, "run_query", slow_query)
     monkeypatch.setattr(runtime_module.config, "REQUEST_DEADLINE_SECONDS", 1)
-    runtime.use_script([{"name": "get_order", "args": {"order_id": "ORD-78421"}}, "never reached"])
+    runtime.use_script(["never reached"])                 # the routed get_order is the slow call
 
     async def go():
         session = await runtime.create_session("analyst-test")
@@ -335,3 +412,26 @@ def test_the_request_deadline_fires_while_a_sync_tool_is_still_running(runtime, 
     assert turn.timed_out and elapsed < 2.5                # the deadline, not the 3 s query, ended the turn
     assert turn.answer.startswith("OUTCOME: partial")
     assert turn.trace["termination"] == "REQUEST_DEADLINE_EXCEEDED"      # abandon() still wrote the trace
+
+
+def test_an_order_tool_only_sees_an_order_named_now_or_the_sessions_order():
+    from orchestrator.order_exception_agent.agent import order_in_scope
+
+    def ctx(text, current=None):
+        content = types.Content(role="user", parts=[types.Part(text=text)]) if text else None
+        return SimpleNamespace(user_content=content, state={"current_order_id": current} if current else {})
+
+    tool = SimpleNamespace(name="get_order")
+    assert order_in_scope(tool, {"order_id": "ORD-78421"}, ctx("Why is ORD-78421 late?")) is None
+    assert order_in_scope(tool, {"order_id": "ORD-78440"}, ctx("How many reserved?", "ORD-78440")) is None
+    refused = order_in_scope(tool, {"order_id": "ORD-78421"}, ctx("What was the cause for the order we just looked at?"))
+    assert refused["status"] == "error" and refused["error_type"] == "policy"          # SI01: no guessing
+    assert order_in_scope(SimpleNamespace(name="search_knowledge"), {"question": "x"}, ctx("hi")) is None
+
+
+def test_partial_needs_a_failed_tool_or_a_stop():                           # I02: no record is a check that worked
+    no_record = r("check_fulfilment", {"order_id": "ORD-78462"}, results.ok("FUL", "ORD-78462", "t", {"verdict": "unknown"}))
+    _, h, _ = guard.check(answer("partial", "none", "unknown"), [order("ORD-78462"), no_record], stopped=False)
+    assert h["outcome"] == "check_next"
+    _, h, _ = guard.check(answer("partial", "none", "unknown"), [order(), fulfil(None, status="error")], stopped=False)
+    assert h["outcome"] == "partial"                                       # a tool failed: partial stands

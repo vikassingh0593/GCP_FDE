@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from common import freshness, inputs, results
-from orchestrator.tools import query
+from common import bq, freshness, inputs, results
 
 SOURCE = "bigquery:orders"
 
@@ -33,13 +32,13 @@ def get_order(order_id: str) -> dict:
     # The latest snapshot only: an order system appends snapshots over time.
     sql = f"""
         SELECT {", ".join(ORDER_COLUMNS)}, payment_status = 'CREDIT_HOLD' AS payment_hold
-        FROM `{query.table("orders")}`
+        FROM `{bq.table("orders")}`
         WHERE order_id = @order_id
         ORDER BY extracted_at DESC
         LIMIT 1"""
     try:
-        rows = query.run_query(sql, [query.param("order_id", order_id)], SOURCE)
-    except query.QueryFailed as failed:
+        rows = bq.run_query(sql, [bq.param("order_id", order_id)], SOURCE)
+    except bq.QueryFailed as failed:
         return failed.result
     if not rows:
         return results.not_found("ORD", order_id, SOURCE, f"No order {order_id} in the order system.")

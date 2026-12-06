@@ -43,9 +43,10 @@ def main() -> None:
         sys.exit("\nNOT READY:\n  - " + "\n  - ".join(problems))
 
     from google.api_core.exceptions import NotFound
-    from google.cloud import bigquery, storage
 
-    bq = bigquery.Client(project=config.PROJECT_ID, location=config.BIGQUERY_LOCATION)
+    from common.clients import bigquery_client, storage_client
+
+    bq = bigquery_client()
     tables = list(config.OPERATIONAL_TABLES.values()) + [config.BQ_DOCUMENT_REGISTER_TABLE, config.BQ_DOC_CHUNKS_TABLE]
     for table in tables:
         try:
@@ -66,7 +67,7 @@ def main() -> None:
         pass
 
     try:
-        blobs = [b.name for b in storage.Client(project=config.PROJECT_ID).list_blobs(
+        blobs = [b.name for b in storage_client().list_blobs(
             config.GCS_BUCKET, prefix=f"{config.GCS_DOCS_PREFIX}/") if b.name.endswith(".pdf")]
         check(f"bucket holds {len(blobs)} PDFs", len(blobs) > 0, "python -m scripts.load_data")
     except NotFound:

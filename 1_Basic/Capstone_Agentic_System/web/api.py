@@ -104,8 +104,8 @@ async def own_session(user_id: str, session_id: str):
 
 
 def session_view(session) -> dict:
-    first = next((t["text"] for t in runtime().transcript(session) if t["role"] == "analyst"), None)
-    return {"session_id": session.id, "title": (first or "New investigation")[:80],
+    # From session state: list_sessions returns sessions without their events.
+    return {"session_id": session.id, "title": (session.state or {}).get("title") or "New investigation",
             "current_order": (session.state or {}).get("current_order_id"),
             "updated": session.last_update_time}
 

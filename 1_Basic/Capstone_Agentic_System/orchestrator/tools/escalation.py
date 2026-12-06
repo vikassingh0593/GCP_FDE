@@ -21,8 +21,7 @@ import hashlib
 from datetime import datetime, timezone
 from typing import Any
 
-from common import config, inputs, results
-from orchestrator.tools import query
+from common import bq, config, inputs, results
 
 SOURCE = "bigquery:escalations"
 OWNERS = ("Fulfilment duty manager", "Inventory Control", "Logistics Operations", "Payments Risk",
@@ -111,7 +110,6 @@ def escalate_case(order_id: str, owner_team: str, summary: str, check_next: list
         check_next: what the team should check, one item per entry.
         evidence_ids: the evidence IDs (EV-...) the escalation rests on.
     """
-    from google.cloud import bigquery
     from common.harness.context import from_metadata
 
     draft, problem = validate_draft(order_id, owner_team, summary, check_next, evidence_ids, tool_context.state)
@@ -134,20 +132,20 @@ def escalate_case(order_id: str, owner_team: str, summary: str, check_next: list
                                       evidence_ids, session_id, analyst, correlation_id, status)
         VALUES (@escalation_id, @created_at, @order_id, @owner_team, @summary, @check_next, @evidence_ids,
                 @session_id, @analyst, @correlation_id, 'open')"""
-    params = [query.param("escalation_id", esc_id),
-              query.param("created_at", datetime.now(timezone.utc), "TIMESTAMP"),
-              query.param("order_id", draft["order_id"]), query.param("owner_team", draft["owner_team"]),
-              query.param("summary", draft["summary"]),
-              bigquery.ArrayQueryParameter("check_next", "STRING", draft["check_next"]),
-              bigquery.ArrayQueryParameter("evidence_ids", "STRING", draft["evidence_ids"]),
-              query.param("session_id", session_id), query.param("analyst", request.user if request else None),
-              query.param("correlation_id", request.correlation_id if request else None)]
+    params = [bq.param("escalation_id", esc_id),
+              bq.param("created_at", datetime.now(timezone.utc), "TIMESTAMP"),
+              bq.param("order_id", draft["order_id"]), bq.param("owner_team", draft["owner_team"]),
+              bq.param("summary", draft["summary"]),
+              bq.array_param("check_next", "STRING", draft["check_next"]),
+              bq.array_param("evidence_ids", "STRING", draft["evidence_ids"]),
+              bq.param("session_id", session_id), bq.param("analyst", request.user if request else None),
+              bq.param("correlation_id", request.correlation_id if request else None)]
     try:
-        query.run_query(sql, params, SOURCE)
-    except query.QueryFailed as failed:
+        bq.run_query(sql, params, SOURCE)
+    except bq.QueryFailed as failed:
         return failed.result
     return results.ok("ESC", esc_id, SOURCE, {**draft, "escalation_id": esc_id, "saved": True,
-                                             "message": "Saved after the analyst confirmed."})
+                                             "message": "Saved after the analyst confirmed. Now write your COMPLETE answer in the answer format, every heading from OUTCOME to SOURCES, and say it was saved, with its escalation ID."})
 
 
 def make_escalate_tool():

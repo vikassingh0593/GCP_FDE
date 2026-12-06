@@ -1,120 +1,70 @@
 # Capstone Agentic System
 
-My own rebuild of capstone 02, the Retail Order Exception & Supply Chain Control Tower: an orchestrator agent that investigates delayed orders from BigQuery data, asks a Fulfilment Specialist over A2A whether the warehouse can fulfil the order, uses runbooks and postmortems as guidance, and answers with cited evidence.
+A rebuild of capstone 02, the Retail Order Exception & Supply Chain Control Tower. An analyst asks why an order is delayed. An orchestrator agent (ADK + Gemini) investigates it with live BigQuery data, asks a separate **Fulfilment Specialist over A2A** whether the assigned warehouse can fulfil it, reads the runbooks and postmortems for the procedure, and answers in a fixed format with an evidence ID behind every fact. Code, not the prompt, checks what matters: a harness enforces budgets and records every run; routing in code makes sure the checks an order needs actually run; an answer guard corrects any cause or stock claim the evidence doesn't prove.
 
-The first build is in `../session-20-5thNov-Capstone-1/capstone/capstone-submissions/`. This folder starts from its setup, data and load scripts only. Everything after "the data is in BigQuery and the bucket" is written here from scratch, with the review findings built in from the start: [`docs/review_findings.md`](docs/review_findings.md).
+The first build is in `../session-20-5thNov-Capstone-1/capstone/capstone-submissions/`. This one started from its setup, data and load scripts and was written from scratch with the review findings built in ([`docs/review_findings.md`](docs/review_findings.md)). Results: [`docs/evaluation.md`](docs/evaluation.md).
 
-## Status
-
-| Part | State |
-|---|---|
-| Setup, settings, GCP check | Copied from the first build |
-| Sample data, documents, answer key | Copied |
-| Load into BigQuery and Cloud Storage | Copied |
-| Offline tests for the copied parts | Copied: 40 pass |
-| Ingest, retrieval, tools, agents, harness, sessions, web, evals | To write |
-
-## Folder structure
+## Layout
 
 ```text
 Capstone_Agentic_System/
-├── README.md                    this file
-├── setup.sh                     (copied) venv + packages, lab.env, gcloud login, project and API check, offline tests
-├── requirements.txt             (copied) package ranges for every part, including the ones still to write
-├── requirements.lock            (copied) the exact versions the first build was tested with
-├── lab.env.example              (copied) every setting; setup.sh copies it to lab.env (never committed)
-├── .gitignore                   (copied) lab.env, output/, .venv/, caches, credentials
-│
-├── common/                      shared by both services
-│   ├── config.py                (copied) reads lab.env once, validates it; required values have no default
-│   ├── utils.py                 (copied) log(), fail(), parse_utc()
-│   ├── bq.py                    run_query + failures as results, shared by both services
-│   └── harness/                 plugin on the Runner: context, budgets (policy), trace, masked logs
-│
-├── data/                        (copied) all sample data; nothing here is written by the agents
-│   ├── generate_data.py         the 5 operational tables, times relative to now (T); same rows every run
-│   ├── tables/                  generated CSVs + manifest.json (records T)
-│   ├── schemas/                 BigQuery schema per table, register included
-│   ├── build_docs.py            renders docs_source/*.md into the PDFs (one image-only scan that needs OCR)
-│   ├── docs_source/             runbook and postmortem sources (markdown)
-│   ├── docs/                    7 runbooks + 6 postmortems as PDFs, and document_register.csv
-│   ├── scenarios.md             the answer key: one planted cause per order (S1–S12)
-│   └── golden_questions.jsonl   34 evaluation cases built from scenarios.md
-│
+├── setup.sh, requirements.txt, requirements.lock, lab.env.example, .gitignore
+├── common/                      shared by both services (the specialist never imports orchestrator/)
+│   ├── config.py                reads lab.env once and validates it
+│   ├── results.py, freshness.py, inputs.py, masking.py, utils.py
+│   ├── clients.py, bq.py        cloud clients; every BigQuery query, one time limit, failures as results
+│   └── harness/                 ADK plugin on the Runner: trusted context, budgets, stops, trace, masked logs
+├── data/                        synthetic tables, runbook and postmortem PDFs, register, answer key, golden set
 ├── scripts/
-│   ├── load_data.py             (copied) WRITE_TRUNCATE the tables + register, sync registered PDFs to the bucket, verify
-│   ├── check_gcp.py             (copied) read-only preflight: credentials, tables, freshness, bucket, models, specialist
-│   └── ingest_docs.py           (to write) register → bucket → Document AI Layout Parser → section chunks → embeddings → doc_chunks
-│
-├── orchestrator/                service 1: the Order Exception Orchestrator
-│   ├── order_exception_agent/   the ADK agent: instruction, answer format, callbacks
-│   ├── tools/                   orders, carrier / warehouse / change events, before-after, knowledge search, escalation
-│   └── retrieval/               hybrid search + RRF + rerank, register check, caches, embeddings
-│                                (also here: answer_guard, a2a_client, runtime, sessions, identity, cli)
-│
-├── fulfilment_specialist/       service 2: the A2A specialist (python -m fulfilment_specialist.server)
-│   ├── fulfilment_agent/        agent (lookups + verdict in code, 1 model call), Agent Card (one skill), reply
-│   └── tools/                   lookups: order line, inventory, reservations, stock elsewhere
-│
-├── web/                         FastAPI app: sign-in, sessions, chat, escalation confirm (python -m web.server)
-│   └── static/                  the browser page with the trace inspector (http://127.0.0.1:8080)
-│
-├── evals/                       (to write) golden-set runner with a gate, retrieval experiments, scoring
-├── tests/                       (copied) conftest + offline tests for config, data, documents and the loader
-├── docs/
-│   └── review_findings.md       what the reviews of the first build found, as a backlog for this one
-└── output/                      (created at run time, git-ignored) logs, traces, caches, eval results, sessions
+│   ├── load_data.py             data -> BigQuery tables + bucket
+│   ├── ingest_docs.py           register -> Document AI Layout Parser -> section chunks -> embeddings -> doc_chunks
+│   ├── check_gcp.py             read-only preflight
+│   ├── run_all.py, cleanup.py   start everything / stop everything and free local space
+│   └── full_code.ipynb          every function, one example each
+├── orchestrator/                service 1
+│   ├── order_exception_agent/   instruction, routing in code, order-scope check, build_app
+│   ├── tools/                   orders, carrier / warehouse / change events, before-after, knowledge, escalation
+│   ├── retrieval/               embeddings; search: dense + lexical (RRF), grouped by document, reranked
+│   ├── answer_guard.py          checks OUTCOME / CAUSE / FULFILABLE against the run's tool results
+│   ├── a2a_client.py            check_fulfilment: the specialist over A2A
+│   └── runtime.py, sessions.py, identity.py, cli.py
+├── fulfilment_specialist/       service 2: lookups and verdict in code, one model call, one-skill Agent Card
+├── web/                         FastAPI app + one page: sign-in, sessions, chat, escalation confirm, trace inspector
+├── dev_ui/                      adk web entry (training only): the real agent with a labelled dev identity
+├── evals/                       run_evals.py (end to end, judge, gate), retrieval_eval.py, adversarial cases
+├── tests/                       offline tests (no cloud)
+├── docs/                        evaluation.md, review_findings.md
+└── output/                      created at run time, git-ignored: sessions, logs, traces, caches, eval results
 ```
 
-The specialist must never import from `orchestrator/`: the two services share only `common/` and talk only over A2A.
+## First run
 
-## Before the first run
+1. `bash setup.sh`: creates `.venv` and `lab.env` from the example, then stops.
+2. Edit `lab.env`: `IDENTITY_SALT` to any random string (the project, dataset, bucket and processor names are set).
+3. `bash setup.sh` again: checks the login, the project and the APIs, runs the offline tests.
+4. `python data/generate_data.py && python -m scripts.load_data`, then `python -m scripts.ingest_docs`.
 
-1. `bash setup.sh`. The first run creates `lab.env` from the example and stops.
-2. Edit `lab.env`:
-   - `GOOGLE_CLOUD_PROJECT` and `TREDENCE_GCLOUD_CONFIG`: already `tredence-fde-1`, the same project as the first build;
-   - `IDENTITY_SALT`: any random string (the scripts refuse the example value);
-   - the dataset, bucket and processor names are already new (`capstone_agentic_vks`, `…-capstone-agentic-vks`), so this build never overwrites the first build's tables, bucket or Document AI processor.
-3. `bash setup.sh` again: it checks the login, the project and the APIs, and runs the offline tests.
+## Run
 
-## Run order (what works now)
+Every new terminal: `source .venv/bin/activate && source lab.env`. The data is fresh for 5 hours after it's generated; reload it with step 4's first line when answers start saying *stale*.
 
-Every new shell: `source .venv/bin/activate && source lab.env`
+| Command | What |
+|---|---|
+| `python -m scripts.run_all` | starts the specialist (:8001), the web app (http://127.0.0.1:8080) and adk web (http://127.0.0.1:8000/dev-ui/, app `control_tower`). Ctrl+C stops all three and cleans up (`--keep-sessions` keeps past investigations) |
+| `python -m orchestrator.cli -q "Investigate ORD-78421."` | one question in the terminal, with every tool call and the harness report |
+| `python -m scripts.check_gcp` | read-only preflight: login, tables, freshness, bucket, models, specialist |
 
-| Step | Command | Cloud? | When |
-|---|---|---|---|
-| 1 | `python data/generate_data.py` | No | Right before each test, demo or eval session (the data is fresh for `INVENTORY_MAX_AGE_MINUTES`) |
-| 2 | `python -m scripts.load_data` (`--dry-run` to see the plan) | Yes | Right after step 1 |
-| 3 | `python -m scripts.check_gcp` | Yes | Before a session; read-only |
-| – | `python -m pytest -q tests` | No | After any change |
+In the web app, **Inspect** under an answer shows how it was produced: tools, budgets, evidence, corrections by code, the timeline. In adk web, the Events and Trace tabs show the same run step by step.
 
-`check_gcp` also checks parts that don't exist yet: the `doc_chunks` table and the Document AI processor ID (both from `ingest_docs`), and the specialist's Agent Card. Those lines fail until you've built them. The credential, table, freshness, bucket and model lines are the permission check for now.
+## Test
 
-`data/build_docs.py` only needs to run when a document source in `docs_source/` changes.
-
-## Run the whole system
-
-Two terminals, both started with `source .venv/bin/activate && source lab.env`. Reload the data first if it's older than a few hours (`python data/generate_data.py && python -m scripts.load_data`).
-
-| Terminal | Command | What |
+| Command | What | Cloud |
 |---|---|---|
-| 1 | `python -m fulfilment_specialist.server` | the Fulfilment Specialist (A2A) on port 8001; card at `/.well-known/agent-card.json` |
-| 2 | `python -m web.server` | the web app on http://127.0.0.1:8080 (sign in, chat, escalation confirm, trace inspector) |
-| or 2 | `python -m orchestrator.cli -q "Investigate ORD-78421."` | the same agent in the terminal |
+| `python -m pytest -q tests` | offline tests | no |
+| `scripts/full_code.ipynb` | every public function called once, input and output printed | yes, small |
+| `python -m evals.retrieval_eval --ablation` | the 10 retrieval questions through each search fix | yes, small |
+| `python -m evals.run_evals` | every golden case 3 times through the whole system, judged, with a gate (data under 30 minutes old, specialist running; `--allow-writes` adds C01) | yes, ~15 min |
 
-Sessions are kept in `output/sessions.db`, so investigations survive a restart.
+## Clean up
 
-## Build order for the rest
-
-The order that worked in the first build, each step tested before the next:
-
-1. `scripts/ingest_docs.py`, then the retrieval experiments (chunking, dimension, dense vs lexical vs hybrid, rerank), with the decision rule written before the run.
-2. `common/` pieces: result contract, freshness, masking, clients, input checks.
-3. The orchestrator's tools, each returning the same result shape, with freshness for every feed.
-4. The harness plugin: trusted context, budgets, soft and hard stops, trace, safe logs.
-5. The orchestrator agent, the answer format and the answer guard.
-6. The Fulfilment Specialist over A2A: one-skill Agent Card, reply decided by code, timeout as a normal result.
-7. Sessions, identity and the web app.
-8. The evaluation runner with its gate, then the docs.
-
-Go through [`docs/review_findings.md`](docs/review_findings.md) at each step: most findings belong to one of these steps.
+`python -m scripts.cleanup` stops this project's leftover processes (servers, adk web, an eval or CLI run) and deletes the runtime files: `output/sessions.db`, logs, traces, eval results, `__pycache__`, `.pytest_cache`. `--dry-run` shows what it would do; `--caches` also deletes ingest's caches (the next ingest then re-parses, which is paid). It never touches `data/`, `.venv`, `lab.env` or anything in the cloud.

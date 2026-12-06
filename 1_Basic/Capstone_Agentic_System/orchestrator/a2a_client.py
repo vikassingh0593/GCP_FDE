@@ -90,6 +90,19 @@ async def ask_specialist(payload: dict, metadata: dict, card_url: str, timeout: 
         return texts[-1] if texts else ""
 
 
+def summary(reply: dict, result: dict) -> str:
+    """One line with every figure the answer must state, so the model copies rather than computes."""
+    r = reply
+    if r.get("on_hand") is None:
+        return f"Verdict {r['verdict']} ({r['reason']}) for {r['order_id']}."
+    holders = ", ".join(f"{h['order_id']} holds {h['quantity']}" for h in r.get("reservations") or [])
+    elsewhere = ", ".join(f"{a['warehouse_id']} has {a['available']} available" for a in r.get("alternatives") or [])
+    return (f"{r['warehouse_id']} / {r['sku']}: {r['on_hand']} on hand, {r['reserved']} reserved"
+            f"{f' ({holders})' if holders else ''}, {r['available']} available; {r['ordered']} ordered. "
+            f"Inventory snapshot {result.get('age_minutes')} minutes old ({result.get('freshness')}). "
+            f"Verdict {r['verdict']} ({r['reason']}).{f' Elsewhere: {elsewhere}.' if elsewhere else ''}")
+
+
 def make_check_fulfilment(card_url: str | None = None, timeout: float | None = None):
     """The tool, bound to one specialist endpoint (tests and evals point it at a dead one)."""
     card_url = card_url or config.FULFILMENT_AGENT_CARD_URL
@@ -137,7 +150,9 @@ def make_check_fulfilment(card_url: str | None = None, timeout: float | None = N
         # A stock verdict rests on the inventory snapshot: its freshness is decided here again, from the
         # snapshot time, by the orchestrator's own rule (no time -> stale).
         stock_verdict = reply["verdict"] in ("yes", "no") or reply["reason"] == "stale_inventory"
-        return results.ok("FUL", order_id, SOURCE, reply, feed="inventory" if stock_verdict else None,
-                          source_time=_snapshot_time(reply) if stock_verdict else None)
+        out = results.ok("FUL", order_id, SOURCE, reply, feed="inventory" if stock_verdict else None,
+                         source_time=_snapshot_time(reply) if stock_verdict else None)
+        out["data"] = {**reply, "inventory_age_minutes": out["age_minutes"], "summary": summary(reply, out)}
+        return out
 
     return check_fulfilment

@@ -26,7 +26,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
 from google.adk.agents.run_config import RunConfig, ToolThreadPoolConfig
-from google.adk.events import Event
+from google.adk.events import Event, EventActions
 from google.adk.runners import Runner
 from google.genai import types
 
@@ -38,7 +38,8 @@ from orchestrator import answer_guard, sessions
 from orchestrator.order_exception_agent.agent import build_app
 
 CONFIRMATION = "adk_request_confirmation"       # ADK's function call when a tool needs the analyst's yes/no
-NOTES_AUTHOR = "control_tower"                  # the event that carries a turn's warnings (no content)
+NOTES_KEY = "turn"                               # custom_metadata key of the event that carries a turn's warnings
+TITLE_KEY = "title"                             # session state: the first question, for the session list
 # Sync tools (BigQuery calls) run in this pool, not on the event loop. On the loop, a 20 s query would
 # block everything: the request deadline (asyncio.wait_for) couldn't fire, and in the web app every other
 # analyst's request would wait. Caveat: a thread can't be killed, so a timed-out query finishes in the
@@ -89,8 +90,8 @@ def warnings_for(trace: dict | None, timed_out: bool) -> list[str]:
 
 class Runtime:
 
-    def __init__(self, session_service=None):
-        self.app, self.harness = build_app()
+    def __init__(self, session_service=None, card_url: str | None = None, timeout: float | None = None):
+        self.app, self.harness = build_app(card_url, timeout)
         self.session_service = session_service or sessions.build_session_service()
         self.app_name = sessions.app_name() if session_service is None else self.app.name
         self.runner = Runner(app=self.app, app_name=self.app_name, session_service=self.session_service)
@@ -116,8 +117,8 @@ class Runtime:
         """Analyst messages and final answers, each answer with its saved warnings, masked."""
         turns: list[dict] = []
         for event in session.events or []:
-            if event.author == NOTES_AUTHOR:
-                note = (event.custom_metadata or {}).get("turn") or {}
+            if (event.custom_metadata or {}).get(NOTES_KEY) is not None and not event.content:
+                note = event.custom_metadata[NOTES_KEY]
                 if turns and turns[-1]["role"] == "agent":
                     turns[-1].update(note)
                 continue
@@ -192,12 +193,13 @@ class Runtime:
             self._paused[pending["id"]] = ctx.correlation_id
         else:
             await self._save_notes(user_id, session_id, ctx.correlation_id, answer, warnings,
-                                   save_answer=timed_out or not _final_text(events))
+                                   save_answer=timed_out or not _final_text(events), title=_question(message))
         return TurnResult(answer=answer, correlation_id=ctx.correlation_id, header=answer_guard.parse_header(answer),
                           trace=trace, pending_confirmation=pending, warnings=warnings, timed_out=timed_out,
                           events=events)
 
-    async def _save_notes(self, user_id, session_id, correlation_id, answer, warnings, *, save_answer: bool) -> None:
+    async def _save_notes(self, user_id, session_id, correlation_id, answer, warnings, *, save_answer: bool,
+                          title: str | None = None) -> None:
         """Keep the turn's warnings (and an answer no model call wrote) in the session itself."""
         session = await self.get_session(user_id, session_id)
         if session is None:
@@ -206,9 +208,15 @@ class Runtime:
             await self.session_service.append_event(session, Event(
                 invocation_id=correlation_id, author=self.app.root_agent.name,
                 content=types.Content(role="model", parts=[types.Part(text=answer)])))
+        delta = {TITLE_KEY: mask_text(title)[:80]} if title and not (session.state or {}).get(TITLE_KEY) else {}
         await self.session_service.append_event(session, Event(
-            invocation_id=correlation_id, author=NOTES_AUTHOR,
-            custom_metadata={"turn": {"correlation_id": correlation_id, "warnings": warnings}}))
+            invocation_id=correlation_id, author=self.app.root_agent.name, actions=EventActions(state_delta=delta),
+            custom_metadata={NOTES_KEY: {"correlation_id": correlation_id, "warnings": warnings}}))
+
+
+def _question(message) -> str | None:
+    """The analyst's text (None for a confirmation reply, which has no text)."""
+    return " ".join(p.text for p in message.parts or [] if getattr(p, "text", None)).strip() or None
 
 
 def _final_text(events: list) -> str:

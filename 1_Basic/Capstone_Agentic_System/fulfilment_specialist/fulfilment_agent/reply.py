@@ -14,11 +14,6 @@ from __future__ import annotations
 
 from typing import Any
 
-VERDICTS = ("yes", "no", "unknown", "not_applicable")
-REASONS = ("enough_stock", "true_shortage", "reserved_stock", "stale_inventory", "no_inventory_record",
-           "order_not_found", "already_shipped", "data_unavailable")
-
-
 def _ok(result: dict | None) -> bool:
     return isinstance(result, dict) and result.get("status") == "ok"
 

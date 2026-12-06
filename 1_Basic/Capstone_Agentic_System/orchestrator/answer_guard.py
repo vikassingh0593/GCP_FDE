@@ -16,13 +16,17 @@ Rules (each one is a test in tests/test_answer_guard_offline.py, plus one where 
                                                         skipped every check and let any cause through)
   the run
     - stopped by the harness, and cause_named / no_problem -> partial
+    - an evidence tool failed (any tool but search and escalation) -> partial
+    - cause_named with CAUSE none -> no_problem for a healthy order, else check_next
+    - partial with no failed tool and no stop -> check_next (a check that worked with too little data)
   CAUSE needs its own proof, fresh, from THIS run, tied to THIS order or its warehouse:
     - carrier_weather_hold   a WX-HOLD carrier exception
     - carrier_delay          another carrier exception code (a silent carrier is not a cause)
     - warehouse_disruption   an open event at the ORDER's warehouse (review: another warehouse's
                              events were accepted)
     - recent_change          compare_before_after_change -> consistent_with_change, fresh (review:
-                             a stale comparison was accepted)
+                             a stale comparison was accepted), AND a fresh fulfilment verdict yes:
+                             with ALLOC-E107 only confirmed stock makes the rule the cause
     - payment_hold           get_order -> payment_hold true
     - inventory_shortage / allocation_reserved   a fresh fulfilment verdict no, reason true_shortage /
                              reserved_stock
@@ -33,12 +37,16 @@ Rules (each one is a test in tests/test_answer_guard_offline.py, plus one where 
                              silent agrees with the order -> check_next. Carrier not checked -> leave it
     - no_problem             the order was looked up and isn't overdue
     - answer (follow-up)     its cause must be proven in this run or the previous turn's trace
-                             (review: "answer" + recent_change with nothing looked up was accepted)
+                             (review: "answer" + recent_change with nothing looked up was accepted);
+                             nothing investigated at all -> clarify; CAUSE always none (the
+                             cause belongs to the investigation)
   FULFILABLE
     - every stock claim must agree with the latest fresh fulfilment verdict, taken from the SAME call
       as its freshness (review: verdict from one call, "fresh" from another)
     - with a "yes" verdict: not_now needs an open disruption at the order's warehouse, and
-      no_under_current_rule needs reason code ALLOC-E107 (review: not_now over a fresh yes)
+      no_under_current_rule needs reason code ALLOC-E107 (review: not_now over a fresh yes), and
+      "yes" with ALLOC-E107 becomes no_under_current_rule, and "yes" with an open disruption at the
+      order's warehouse becomes not_now
     - a shipped order: not_applicable
 
 The facts come from the harness: InvocationTrace.results holds this run's full tool results (in
@@ -69,6 +77,7 @@ LINE = {k: re.compile(rf"^\s*{k}\s*:.*$", re.M | re.I) for k in ("OUTCOME", "CAU
 STOCK_CLAIMS = {"yes", "no", "not_now", "no_under_current_rule"}
 SHIPPED = {"SHIPPED", "OUT_FOR_DELIVERY", "DELIVERED"}
 CHECKED_EVENT = "ANSWER_CHECKED"
+EVIDENCE_OPTIONAL = {"search_knowledge", "escalate_case"}     # a failed search or a refused draft isn't missing evidence
 
 
 def parse_header(answer: str) -> dict[str, str | None]:
@@ -146,7 +155,9 @@ def cause_supported(cause: str, f: dict) -> bool:
         "carrier_weather_hold": code == "WX-HOLD",
         "carrier_delay": bool(code),                                   # a silent carrier has no code
         "warehouse_disruption": bool(f["warehouse_open"]),
-        "recent_change": "consistent_with_change" in f["change_patterns"],
+        # ALLOC-E107 means "no eligible warehouse under the rule": only with stock confirmed there can
+        # the rule be the cause (without the stock check it may be a shortage).
+        "recent_change": "consistent_with_change" in f["change_patterns"] and f["verdict"] == "yes",
         "payment_hold": f["order_fresh"] and bool(f["order"].get("payment_hold")),
         "inventory_shortage": f["verdict"] == "no" and f["verdict_reason"] == "true_shortage",
         "allocation_reserved": f["verdict"] == "no" and f["verdict_reason"] == "reserved_stock",
@@ -186,11 +197,27 @@ def check(answer: str, results: list[dict], *, stopped: bool,
     evidence = list(previous_results or []) + list(results) if (previous_results and not own_order) else list(results)
     f = facts(evidence)
 
+    # An "answer" (a follow-up) with nothing investigated in this run or this session can't be one:
+    # there is no order to answer about, so ask which order.
+    if h["outcome"] == "answer" and not any(r["result"].get("status") == "ok" for r in evidence):
+        fix("outcome", "clarify", "nothing was investigated in this session, so there is no order to answer about")
+        fix("cause", "none", "clarify names no cause")
+        fix("fulfilable", "not_applicable", "clarify makes no stock claim")
+        return _rewrite(answer, h, fixes)
+
     # 4. The run itself.
     if stopped and h["outcome"] in ("cause_named", "no_problem"):
         fix("outcome", "partial", "the harness stopped this investigation before it finished")
     if f["order_error"] and h["outcome"] in ("cause_named", "no_problem", "check_next"):
         fix("outcome", "partial", "the order lookup failed")
+    failed = sorted({r["tool"] for r in results if r["result"].get("status") == "error"} - EVIDENCE_OPTIONAL)
+    if failed and h["outcome"] in ("cause_named", "no_problem", "check_next"):
+        fix("outcome", "partial", f"{', '.join(failed)} failed, so the evidence is incomplete")
+    # partial means a tool failed or the run was stopped. "No inventory record" or a stale snapshot is a
+    # check that worked with too little data: that is check_next.
+    if (original["outcome"] == "partial" and h["outcome"] == "partial" and not stopped
+            and not any(r["result"].get("status") == "error" for r in results)):
+        fix("outcome", "check_next", "no tool failed and the run wasn't stopped: the checks worked, the data isn't enough")
     if f["fulfil_tried"] and not f["fulfil_ok"]:
         if h["outcome"] in ("cause_named", "no_problem", "check_next"):
             fix("outcome", "partial", "the fulfilment check failed")
@@ -203,6 +230,13 @@ def check(answer: str, results: list[dict], *, stopped: bool,
             fix("outcome", "check_next", "the named cause was not proven")
 
     # 6. OUTCOME rules.
+    if h["outcome"] == "cause_named" and h["cause"] == "none":
+        healthy = (f["order"] and not f["order"].get("status_reason_code") and not (f["order"].get("overdue_hours") or 0) > 0
+                   and not (f["carrier"] or {}).get("latest_exception_code") and not (f["carrier"] or {}).get("silent"))
+        fix("outcome", "no_problem" if healthy else "check_next",
+            "cause_named needs a cause; " + ("nothing is wrong with the order" if healthy else "none was proven"))
+    if h["outcome"] == "answer" and h["cause"] != "none":
+        fix("cause", "none", "a one-fact follow-up carries no cause; the cause belongs to the investigation")
     if h["outcome"] == "escalate" and f["shipped"] and f["carrier"] is not None and f["carrier"].get("has_pickup"):
         fix("outcome", "cause_named" if h["cause"] != "none" else "check_next",
             "the order and the carrier agree the parcel was picked up; nothing disagrees")
@@ -222,6 +256,11 @@ def check(answer: str, results: list[dict], *, stopped: bool,
             fix("fulfilable", "no", "the fulfilment check says the stock doesn't cover the order")
         elif v == "yes" and h["fulfilable"] == "no":
             fix("fulfilable", "yes", "the fulfilment check says the stock covers the order")
+        elif v == "yes" and h["fulfilable"] == "yes" and f["order"].get("status_reason_code") == "ALLOC-E107":
+            fix("fulfilable", "no_under_current_rule", "stock is there, but reason code ALLOC-E107 makes the order "
+                                                       "ineligible under the current allocation rule")
+        elif v == "yes" and h["fulfilable"] == "yes" and f["warehouse_open"]:
+            fix("fulfilable", "not_now", "stock is there, but the warehouse has an open disruption: it can't ship now")
         elif v == "yes" and h["fulfilable"] == "not_now" and not f["warehouse_open"]:
             fix("fulfilable", "yes", "stock covers the order and no open disruption at its warehouse was found")
         elif (v == "yes" and h["fulfilable"] == "no_under_current_rule"

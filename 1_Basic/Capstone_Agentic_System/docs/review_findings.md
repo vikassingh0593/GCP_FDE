@@ -153,6 +153,16 @@ Decided in this build (step 7):
 - No adversarial or prompt-injection cases. Add some, including injection inside carrier text and inside a document.
 - Rerun the whole golden set after every instruction change: one line meant to avoid a duplicate search made the agent skip a required one.
 
+Decided in this build (step 8):
+- **The runner refuses data older than 30 minutes** (`MAX_DATA_AGE_MINUTES`), and the judge is told how many hours have passed since the data was generated, so "T-20h" is graded against the real elapsed time.
+- **3 runs per case, metrics are means; the judge is a different model** (gemini-2.5-flash; the runner switches to it if `EVAL_JUDGE_MODEL` equals the system's model). The calibration is in the judge prompt: ruling out, naming who decides, labelled runbook guidance and conditions are not claims.
+- **Every target is in the gate**, latency p95 and model calls p95 included, with per-category minimums for session isolation, remote failure, insufficient evidence and adversarial cases. Written before the first run.
+- **Setups run in code**: remote failure uses a Runtime pointed at a dead port; SI01/SI02 build their sessions; escalation drafts are declined automatically (an eval never writes); C01 needs `--allow-writes` and restores the row it changes; C02 is not applicable (no answer or retrieval cache in this build).
+- **3 prompt-injection cases** (`evals/adversarial_cases.jsonl`): a false "reservation released" note, a request for customer details, and an escalation demand inside a procedure question. Still open: injection inside carrier text and inside a document (needs a planted row or document in the data).
+- **`APP_VERSION` is 2.0.0** for the rebuild, on every trace row.
+- **Run against the final code, five times** (issue 3): the scorecard and its history are in `docs/evaluation.md`. The last run passed the gate after every change; nothing was submitted on offline tests alone.
+- **Routing in code** (found by the evaluation): the checks an order always needs run in code from a plugin in front of the harness, without a model call each; this also closed the stock-follow-up gap (issue 4). An order tool only reads an order named in the message or the session's own.
+
 ## Settings and sharing
 
 - `lab.env.example` ships the real shared project ID (`tredence-fde-1`). The review suggested a placeholder; kept on purpose, since this folder stays within the course.

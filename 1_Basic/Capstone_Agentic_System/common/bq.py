@@ -1,4 +1,5 @@
-"""One way for every tool, in BOTH services, to run a read-only BigQuery query and turn failures into results.
+"""One way for every BigQuery query in both services (tools, search, the specialist's lookups, the eval)
+to run, with one time limit, and to turn failures into results.
 
 A tool must never raise a raw exception into the model: a BigQuery timeout becomes a
 "timeout" result the model can report, not a crash. How each failure is classified:
@@ -40,6 +41,23 @@ def param(name: str, value, kind: str = "STRING"):
     from google.cloud import bigquery
 
     return bigquery.ScalarQueryParameter(name, kind, value)
+
+
+def array_param(name: str, kind: str, values: list):
+    """An array parameter: array_param("codes", "STRING", ["WX-HOLD"]) for IN UNNEST(@codes)."""
+    from google.cloud import bigquery
+
+    return bigquery.ArrayQueryParameter(name, kind, values)
+
+
+def table_loaded_at(name: str, source: str):
+    """When an operational table was last written (its last load): the watermark for a feed whose
+    rows carry no received time (warehouse events, change log). Raises QueryFailed like run_query."""
+    rows = run_query(f"""
+        SELECT TIMESTAMP_MILLIS(last_modified_time) AS loaded_at
+        FROM `{config.PROJECT_ID}.{config.BQ_DATASET}.__TABLES__`
+        WHERE table_id = @table""", [param("table", config.OPERATIONAL_TABLES[name])], source)
+    return rows[0]["loaded_at"] if rows else None
 
 
 def run_query(sql: str, params: list, source: str) -> list[dict]:

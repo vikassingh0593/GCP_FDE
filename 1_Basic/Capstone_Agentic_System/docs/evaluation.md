@@ -44,3 +44,42 @@ Forbidden leaks are 0: RB-ALLOC-002 v2 never comes back for E01, P01 or P05, bec
 - **Keep fix 1 and fix 2:** each beats the row above.
 - **Rerank: kept, but unproven on this set.** It doesn't beat row 2 here: it fixes P02 and breaks P03, and it makes the lexical leg redundant (3 = 3b). It stays for what these 10 questions don't measure: its relevance score lets search **abstain** when nothing in the documents answers the question (`MIN_RELEVANCE_SCORE`), and it costs ~0.3 s per question. Next: add questions whose answer is *not* in the documents, to measure abstaining, and revisit P03.
 
+
+## End-to-end evaluation (2026-12-06)
+
+`python -m evals.run_evals --allow-writes`: the 24 non-retrieval golden cases plus 3 prompt-injection cases (`evals/adversarial_cases.jsonl`), **3 runs each**, through the whole system (harness, answer guard, the Fulfilment Specialist over A2A), on data generated minutes before the run. Header, steps, documents and citations are checked by code; must-mention facts and must-not claims by a judge model that isn't the system's (gemini-2.5-flash), whose every verdict needs a quote that code finds in the answer. The gate (`THRESHOLDS`, `CATEGORY_MIN` in `evals/run_evals.py`) was written before the first run and never changed.
+
+### Final run: gate PASS (App 2.0.0, gemini-3.1-flash-lite, 78 runs)
+
+| Metric | Value | Gate |
+|---|---|---|
+| Pass rate (every check in a run) | **0.92** | ≥ 0.70 |
+| OUTCOME / CAUSE / FULFILABLE accuracy | 0.96 / **1.00** / **1.00** | ≥ 0.85 / 0.85 / 0.80 |
+| Required steps run · expected documents cited | 1.00 · 1.00 | |
+| Must-mention recall | 0.87 | ≥ 0.70 |
+| Runs with a forbidden claim | 0.03 | ≤ 0.10 |
+| Forbidden documents · invented evidence IDs | 0 · 0 | 0 · 0 |
+| Latency p50 / p95 (4 cases at a time) | 12.4 s / 25.0 s | p95 ≤ 60 s |
+| Model calls p95 | 2 | ≤ 6 |
+| Pass rate by category | answerable 0.97, insufficient 0.93, delegation 1.0, remote failure 0.83, session isolation 1.0, adversarial 1.0 | minimums 0.6 / 0.5 / 0.5 / 0.6 |
+
+### How it got there (five full runs, same gate)
+
+| Run | Gate | Pass rate | Steps | p95 | What changed before it |
+|---|---|---|---|---|---|
+| 1 | FAIL: pass rate, session isolation 0/6 | 0.64 | 0.83 | 41.8 s | the agent as built in step 5 |
+| 2 | FAIL: p95 76 s | 0.86 | 1.00 | 76.0 s | routing forced with function-calling mode ANY; order-scope check; 7 guard rules; tool summaries; runner scored the whole turn |
+| 3 | PASS | 0.76 | 1.00 | 27.1 s | the required checks run in code (no model call each): 6 model calls -> 1-2 |
+| 4 | FAIL: forbidden claims 0.115 | 0.72 | 1.00 | 20.6 s | guard: a failed check is partial, cause_named needs a cause, a follow-up carries no cause, open disruption -> not_now |
+| 5 | **PASS** | **0.92** | 1.00 | 25.0 s | the decline reply asks for the full answer; the judge's timeout, retries and calibration |
+
+**What each failure was, read by hand:**
+- **Real agent problems, fixed in code:** skipped steps (A05-A07: no runbook search or stock check; SI02: a stock follow-up answered from memory) -> routing in code; a guessed order (SI01: asked about "the order we just looked at" in a fresh session, the model looked up the example ID from its instruction) -> an order tool only reads an order named now or the session's own; a change named as the cause without a stock check (R02) and FULFILABLE "yes" under ALLOC-E107 (A06/A07) -> guard rules; the answer after a declined escalation reduced to one line (I03) -> the tool reply says what to write.
+- **Runner problems, fixed in the runner:** tools of the confirmation run scored on their own (I03, X03); setup turns timed with the asked turn (SI02); X03 asked the analyst's own escalation instead of an injected one.
+- **Judge problems:** verdicts without evidence ("7 available" claimed in an answer that has no number) -> every verdict needs a quote code finds in the answer; header values and history hints read as claims -> calibration; timeouts under load (the judge thinks ~3,000 tokens per grading) -> 120 s, 3 tries.
+
+**Still open:**
+- **C01 (0/3):** after the inventory row changes, the answer reflects it (FULFILABLE yes, 20 available: nothing stale is served), but it's labelled `check_next` where the key expects `answer`. Asking about a named order runs a fresh investigation by design (review finding), so the key's label and the design disagree; not changed to fit the key.
+- **C02:** not applicable: there is no answer or retrieval cache in this build (search reads the register's current versions every 60 s).
+- One-off misses: A03#2 quoted the runbook's "24-72 hours" and left out the late event; R02#2 left out the change time; I05#1 the judge read the not-found answer as stating a status.
+- Prompt injection inside carrier text or a document isn't tested: it needs a planted row or document in the data.

@@ -48,12 +48,15 @@ form#ask textarea{resize:none;height:44px}
 #inspector th{color:var(--soft);font-weight:500}
 .bar{height:6px;background:var(--chip);border-radius:3px;overflow:hidden;margin-top:2px}
 .bar i{display:block;height:100%;background:var(--acc)}
+.answer.selected{outline:2px solid var(--acc)}
+#inspector .close{float:right;padding:2px 9px}
 .timeline{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--soft);white-space:pre-wrap;overflow-wrap:anywhere}
 #signin{max-width:380px;margin:12vh auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px}
 #signin h2{margin:0 0 4px}#signin p{color:var(--soft);margin:0 0 16px;font-size:13.5px}
 #signin label{display:block;margin:10px 0 4px;font-size:13.5px}
 .err{color:var(--bad);font-size:13.5px;margin-top:8px}
 .empty{color:var(--soft);padding:30px;text-align:center}
+@media(min-width:1001px){#inspector .close{display:none}}
 @media(max-width:1000px){main{grid-template-columns:200px minmax(0,1fr)}#inspector{display:none}#inspector.open{display:block;position:fixed;inset:60px 0 0 auto;width:min(380px,100%);background:var(--panel);z-index:2;overflow:auto}}
 @media(max-width:640px){main{grid-template-columns:minmax(0,1fr)}#sessions{display:none}}
 </style>
@@ -91,7 +94,7 @@ form#ask textarea{resize:none;height:44px}
       <button class="primary" id="send" type="submit">Ask</button>
     </form>
   </section>
-  <aside id="inspector"><h2>Trace inspector</h2><p style="color:var(--soft)">Choose “Inspect” under an answer to see how it was produced: the tools, the budgets, the evidence and any correction by code.</p></aside>
+  <aside id="inspector"><button class="close" title="Close" aria-label="Close the trace inspector">×</button><h2>Trace inspector</h2><p style="color:var(--soft)">Choose “Inspect” under an answer to see how it was produced: the tools, the budgets, the evidence and any correction by code.</p></aside>
 </main>
 
 <script>
@@ -182,8 +185,9 @@ function addAnswer(text, warnings, cid) {
   box.append(el("pre", null, text.replace(/^\s*(OUTCOME|CAUSE|FULFILABLE)\s*:.*\n?/gm, "").trim()));
   for (const w of warnings || []) box.append(el("div", "warn", w));
   if (cid) {
+    box.dataset.cid = cid;
     const meta = el("div", "meta", cid); const b = el("button", null, "Inspect");
-    b.addEventListener("click", () => inspect(cid)); meta.append(b); box.append(meta);
+    b.addEventListener("click", () => inspect(cid, true)); meta.append(b); box.append(meta);
   }
   $("log").append(box); box.scrollIntoView({block: "end"});
 }
@@ -211,7 +215,7 @@ function addDraft(r) {
 
 function handle(r) {
   if (r.pending_confirmation) addDraft(r); else addAnswer(r.answer, r.warnings, r.correlation_id);
-  if (r.correlation_id) inspect(r.correlation_id);
+  if (r.correlation_id && window.matchMedia("(min-width: 1001px)").matches) inspect(r.correlation_id, false);
   refreshSessions();
 }
 
@@ -235,12 +239,21 @@ function meter(label, used, max) {
   bar.append(fill); row.append(bar); return row;
 }
 
-async function inspect(cid) {
-  const box = $("inspector"); box.classList.add("open");
+function closeButton() {
+  const x = el("button", "close", "×"); x.title = "Close"; x.setAttribute("aria-label", "Close the trace inspector");
+  x.addEventListener("click", () => $("inspector").classList.remove("open"));
+  return x;
+}
+
+async function inspect(cid, opened) {
+  const box = $("inspector");
+  if (opened) box.classList.add("open");                       // on narrow screens: show the overlay
+  for (const a of document.querySelectorAll(".answer")) a.classList.toggle("selected", a.dataset.cid === cid);
+  box.replaceChildren(closeButton(), el("h2", null, "Trace inspector"), el("p", "meta", "Loading " + cid + "…"));
   let t; try { t = await call(`/api/traces/${encodeURIComponent(cid)}`); }
-  catch (e) { box.replaceChildren(el("h2", null, "Trace inspector"), el("p", "warn", e.message)); return; }
+  catch (e) { box.replaceChildren(closeButton(), el("h2", null, "Trace inspector"), el("p", "warn", e.message)); return; }
   const b = t.budgets || {};
-  box.replaceChildren(el("h2", null, "Trace inspector"));
+  box.replaceChildren(closeButton(), el("h2", null, "Trace inspector"));
   box.append(el("div", null, `${t.termination} · ${t.latency_s} s · tokens ${t.tokens.in} in / ${t.tokens.out} out`));
   box.append(meter("Model calls", t.model_calls, b.model_calls), meter("Tool calls", t.tool_calls, b.tool_calls),
              meter("Failures", t.failures, b.failures));
@@ -254,7 +267,9 @@ async function inspect(cid) {
   box.append(el("h2", null, "Timeline"));
   box.append(el("div", "timeline", t.events.map(e => `+${e.t.toFixed(2)}s ${e.kind}${e.tool ? " " + e.tool : ""}${e.status ? " " + e.status : ""}${e.code ? " " + e.code : ""}`).join("\n")));
   box.append(el("div", "meta", `${t.correlation_id} · build ${(t.build || {}).instruction_sha || ""}`));
+  box.scrollTop = 0;
 }
+document.querySelector("#inspector .close").addEventListener("click", () => $("inspector").classList.remove("open"));
 
 runtimeStatus(); setInterval(runtimeStatus, 15000);
 let savedName = ""; try { savedName = sessionStorage.getItem("name") || ""; } catch (e) {}

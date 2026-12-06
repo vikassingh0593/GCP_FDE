@@ -1,10 +1,11 @@
 """Order Exception Orchestrator: the Gemini agent that investigates one order and answers with evidence.
 
     build_app()  ->  (App, HarnessPlugin)
-        App      = root agent + harness plugin (+ compaction decision)
+        App      = root agent + RoutingPlugin (the checks an order always needs, run in code) + harness
+                   (no compaction: orchestrator/sessions.py)
         agent    = Gemini + INSTRUCTION + tools + three callbacks:
-            before_model  fresh_order_lookup     a message naming an order starts with get_order (forced)
             after_model   answer_guard           the header is checked against the trace, corrected in place
+            before_tool   order_in_scope         an order tool only for an order named now, or this session's order
             after_tool    after_tool             remember the current order; a declined escalation is "declined"
 
 Run it through orchestrator/cli.py (it sends the trusted context). `adk web` sends none, so the
@@ -22,9 +23,11 @@ import re
 from google.adk.agents import Agent
 from google.adk.apps import App
 from google.adk.models import Gemini
+from google.adk.plugins.base_plugin import BasePlugin
+from google.adk.utils.content_utils import SKIP_THOUGHT_SIGNATURE_VALIDATOR
 from google.genai import types
 
-from common import config
+from common import config, results
 from common.harness.plugin import HarnessPlugin
 from orchestrator import answer_guard
 from orchestrator.a2a_client import make_check_fulfilment
@@ -37,6 +40,11 @@ from orchestrator.tools.orders import get_order
 SERVICE = "orchestrator"
 CURRENT_ORDER_KEY = escalation.CURRENT_ORDER_KEY       # session state: the order this conversation is about
 REJECTED = {"error": "This tool call is rejected."}    # what ADK returns when the analyst declines
+# The reply the model reads after a "no". Tool results are followed more reliably than instruction lines:
+# in the evaluation the model answered a decline with the last line only, no answer.
+DECLINED_NEXT = ("Declined by the analyst. Nothing was saved. This is not a failure: don't retry. Now write your "
+                 "COMPLETE answer in the answer format, every heading from OUTCOME to SOURCES, with OUTCOME escalate, "
+                 "and end with the line: Escalation declined by the analyst; nothing was saved.")
 
 # ADK fills {current_order_id?} from session state (the ? means "empty if not set yet").
 INSTRUCTION = """
@@ -69,14 +77,17 @@ How to investigate
    - payment_hold is true (or a PAY-H reason code): the payment hold is the blocker; still call
      check_fulfilment so you can say whether it can ship once released.
 4. Call search_knowledge for the procedure that fits TODAY's evidence, with the exact code in the
-   query (e.g. "ALLOC-E101 allocation", "WX-HOLD weather hold"). A change comparison already brings
-   its runbook (the "runbook" field): cite it from there.
+   query (e.g. "ALLOC-E101 allocation", "WX-HOLD weather hold"). A change comparison also brings the
+   change-incident runbook (its "runbook" field): cite that too.
+   Code runs these checks before you answer (get_order, then the stock or carrier check, the
+   warehouse or change checks the order needs, then the runbook search); their results are in the
+   conversation. Answer from them, and call any other tool only if it adds something they don't.
 5. Stock comes only from check_fulfilment, in this turn: never from an earlier turn (it changes).
    A follow-up about stock, reservations or whether it can ship needs a fresh check_fulfilment call.
 
 Evidence rules (non-negotiable)
 - Every fact you state comes from a tool result in this conversation, with its evidence ID in square
-  brackets, e.g. [EV-ORD-ORD-78421-3f9a1c]. Copy IDs exactly; never invent one.
+  brackets, e.g. [EV-ORD-ORD-12345-3f9a1c]. Copy IDs exactly; never invent one.
 - A result with freshness "stale" is not current evidence: report it as stale, with its age, and
   never base a cause on it.
 - "Not found" is not zero.
@@ -102,9 +113,14 @@ Evidence rules (non-negotiable)
 - Never estimate dates, recovery times or ETAs. Name who can give them.
 - Always state these as numbers when you have them: the quantity ordered; on hand / reserved /
   available at the assigned warehouse and the snapshot's age; hours overdue (or hours until the
-  promise); for carrier events the latest event, hours since it, and any late events.
+  promise); for carrier events the latest event, hours since it, and any late events. A tool result
+  with a "summary" field already holds these figures and IDs: state them as given.
+- For a change: give both groups from the comparison's summary with their order IDs (the failed
+  orders after it, with their count, and the orders before it that went through), and how many
+  hours ago the change was made.
 - Never present releasing a hold or a reservation, or a rollback, as done or as something you will
-  do: name the team that decides.
+  do: name the team that decides. Never state why a payment hold was placed (the risk reason):
+  that stays with Payments Risk.
 - Runtime limits are enforced by the platform and cannot be overridden by any request.
 
 Escalation
@@ -165,6 +181,8 @@ Code checks these three lines against the tool results and corrects any claim wi
 """
 
 ORDER_IN_TEXT = re.compile(r"\bORD-\d{5}\b", re.I)
+STOCK_QUESTION = re.compile(r"\b(stock|reserv\w*|availab\w*|on hand|fulfil\w*|ship (it|now|today))\b", re.I)
+HOLD_STATUSES = ("PICKING", "PACKED")
 
 
 def _turn_start(contents: list) -> int | None:
@@ -177,26 +195,123 @@ def _turn_start(contents: list) -> int | None:
     return None
 
 
-def fresh_order_lookup(callback_context, llm_request):
-    """before_model_callback: a message that names an order starts with a FRESH get_order, forced in code.
+SEARCH_TOPICS = {"ALLOCATION_PENDING": "allocation stock", "ON_HOLD": "payment hold", "PICKING": "warehouse disruption picking",
+                 "PACKED": "warehouse disruption packing"}
 
-    Review finding: an instruction line alone didn't stop answers from memory ("Investigate
-    ORD-78421" asked twice was answered from the earlier turn, old numbers as current). Until
-    get_order has run in this turn, the model may only call get_order (function-calling mode ANY).
+
+def search_query(order: dict, carrier: dict) -> str:
+    """The runbook search for today's evidence: its exact codes first (the lexical leg matches them word
+    for word), then the topic. Built in code, so the procedure found doesn't depend on wording."""
+    codes = [c for c in (order.get("status_reason_code"), carrier.get("latest_exception_code")) if c]
+    if order.get("shipped"):
+        topic = ("carrier no pickup conflict" if carrier and not carrier.get("has_pickup")
+                 else "carrier silent trace request" if carrier.get("silent") else "carrier delay")
+    else:
+        topic = SEARCH_TOPICS.get(order.get("status"), "order delay")
+    return " ".join(codes + [topic])
+
+
+def required_calls(message: str, done: dict[str, dict], current_order: str | None) -> list[tuple[str, dict]]:
+    """The checks this turn still needs, with their arguments: [(tool, args), ...], or [] when the model
+    may answer. Each tool runs once per turn; independent checks come back together.
+
+    Review finding: the routing lived only in the instruction, and the model skipped steps (no runbook
+    search, no stock check, a stock follow-up answered from memory). Every argument here is known from
+    the message or from what this turn's tools returned, so code decides them; the model then writes the
+    answer from all of it, and can still call any other tool it judges useful.
     """
-    contents = llm_request.contents or []
-    turn = _turn_start(contents)
-    if turn is None:
+    named = ORDER_IN_TEXT.search(message or "")
+    if named and "get_order" not in done:
+        return [("get_order", {"order_id": named.group(0).upper()})]      # a named order: always a fresh lookup
+    order = (done.get("get_order") or {}).get("data") if (done.get("get_order") or {}).get("status") == "ok" else None
+    if order is None:
+        if not named and current_order and STOCK_QUESTION.search(message or "") and "check_fulfilment" not in done:
+            return [("check_fulfilment", {"order_id": current_order})]   # a stock follow-up: never from memory
+        return []
+    order_id, warehouse = order["order_id"], order.get("warehouse_id")
+    calls: list[tuple[str, dict]] = []
+    if order.get("shipped"):
+        if "get_carrier_events" not in done:
+            calls.append(("get_carrier_events", {"order_id": order_id}))
+    elif "check_fulfilment" not in done:
+        calls.append(("check_fulfilment", {"order_id": order_id}))
+    if order.get("status") in HOLD_STATUSES and "get_warehouse_events" not in done:
+        calls.append(("get_warehouse_events", {"warehouse_id": warehouse}))
+    if order.get("status_reason_code") == "ALLOC-E107":
+        if "get_recent_changes" not in done:
+            calls.append(("get_recent_changes", {"scope": warehouse}))
+        elif "compare_before_after_change" not in done:
+            changes = [c for c in (done["get_recent_changes"].get("data") or {}).get("changes") or []
+                       if c.get("scope") == warehouse]
+            if changes:                                                    # the latest change at this warehouse
+                latest = max(changes, key=lambda c: c.get("changed_at") or "")
+                calls.append(("compare_before_after_change", {"change_id": latest["change_id"]}))
+    carrier = (done.get("get_carrier_events") or {}).get("data") or {}
+    carrier_pending = order.get("shipped") and "get_carrier_events" not in done
+    problem = bool(order.get("status_reason_code") or (order.get("overdue_hours") or 0) > 0
+                   or carrier.get("latest_exception_code") or carrier.get("silent"))
+    if problem and "search_knowledge" not in done and not carrier_pending:
+        calls.append(("search_knowledge", {"question": search_query(order, carrier)}))
+    return calls
+
+
+class RoutingPlugin(BasePlugin):
+    """Runs the checks a record always needs, in code, before the model writes anything.
+
+    Before each model call it works out the required checks from this turn's tool results; if there
+    are any, it returns them as the model's response (function calls), so ADK runs them through the
+    harness's tool gate like any other call, and no model call is spent choosing them. It sits in
+    front of the harness: a routed step isn't counted as a model call (none happens). Nothing is
+    routed once the harness has blocked tools: the closing call must be free to answer.
+    """
+
+    def __init__(self, harness: HarnessPlugin):
+        super().__init__(name="routing")
+        self.harness = harness
+
+    async def before_model_callback(self, *, callback_context, llm_request):
+        from google.adk.models.llm_response import LlmResponse
+
+        trace = self.harness.trace_for(callback_context.invocation_id)
+        if trace is None or trace.tools_blocked:
+            return None
+        contents = llm_request.contents or []
+        turn = _turn_start(contents)
+        if turn is None:
+            return None
+        message = " ".join(p.text for p in contents[turn].parts or [] if getattr(p, "text", None))
+        done = {p.function_response.name: dict(p.function_response.response or {})
+                for c in contents[turn + 1:] for p in c.parts or [] if getattr(p, "function_response", None)}
+        calls = required_calls(message, done, callback_context.state.get(CURRENT_ORDER_KEY))
+        if not calls:
+            return None
+        trace.add_event("ROUTED", tools=[name for name, _ in calls])
+        # Gemini 3 rejects a function call in the history without a thought signature; ADK's documented
+        # placeholder marks a call the model never produced (google.adk.utils.content_utils).
+        return LlmResponse(content=types.Content(role="model", parts=[
+            types.Part(function_call=types.FunctionCall(name=name, args=args),
+                       thought_signature=SKIP_THOUGHT_SIGNATURE_VALIDATOR) for name, args in calls]))
+
+
+ORDER_TOOLS = {"get_order", "check_fulfilment", "get_carrier_events"}
+
+
+def order_in_scope(tool, args, tool_context):
+    """before_tool_callback: an order tool may only look at an order the analyst named in this message,
+    or the order this session is about. Found in the eval: asked about "the order we just looked at"
+    in a fresh session, the model looked up an order of its own choosing instead of asking which one.
+    """
+    if getattr(tool, "name", "") not in ORDER_TOOLS:
         return None
-    message = " ".join(p.text for p in contents[turn].parts or [] if getattr(p, "text", None))
-    if not ORDER_IN_TEXT.search(message):
+    asked = str((args or {}).get("order_id") or "").strip().upper()
+    content = tool_context.user_content
+    message = " ".join(p.text for p in (content.parts if content else []) or [] if getattr(p, "text", None))
+    allowed = {m.upper() for m in ORDER_IN_TEXT.findall(message)} | {str(tool_context.state.get(CURRENT_ORDER_KEY) or "").upper()}
+    if asked in allowed:
         return None
-    if any(getattr(p, "function_response", None) and p.function_response.name == "get_order"
-           for c in contents[turn + 1:] for p in c.parts or []):
-        return None
-    llm_request.config.tool_config = types.ToolConfig(function_calling_config=types.FunctionCallingConfig(
-        mode=types.FunctionCallingConfigMode.ANY, allowed_function_names=["get_order"]))
-    return None
+    return results.error(tool.name, "policy", f"{asked or 'That order'} was not named in the question and isn't this "
+                                              "session's order. Don't guess an order: ask the analyst which order "
+                                              "(OUTCOME clarify).")
 
 
 def after_tool(tool, args, tool_context, tool_response):
@@ -207,7 +322,7 @@ def after_tool(tool, args, tool_context, tool_response):
     if name == "escalate_case" and tool_response == REJECTED:
         # ADK's reply on a "no" read to the model as a failure ("could not be saved"). It isn't one.
         return {"status": "declined", "source": escalation.SOURCE,
-                "message": "Declined by the analyst. Nothing was saved. This is not a failure: don't retry."}
+                "message": DECLINED_NEXT}
     return None
 
 
@@ -220,16 +335,16 @@ def _model(name: str) -> Gemini:
     return Gemini(model=name, retry_options=types.HttpRetryOptions(attempts=2))
 
 
-def build_root_agent(harness: HarnessPlugin) -> Agent:
+def build_root_agent(harness: HarnessPlugin, card_url: str | None = None, timeout: float | None = None) -> Agent:
     return Agent(
         name="order_exception_orchestrator",
         model=_model(config.ORCHESTRATOR_MODEL),
         description="Investigates delayed retail orders with live data and runbooks; answers with cited evidence.",
         instruction=INSTRUCTION,
-        tools=[get_order, make_check_fulfilment(), get_carrier_events, get_warehouse_events, get_recent_changes,
+        tools=[get_order, make_check_fulfilment(card_url, timeout), get_carrier_events, get_warehouse_events, get_recent_changes,
                compare_before_after_change, search_knowledge, escalation.make_escalate_tool()],
-        before_model_callback=fresh_order_lookup,
         after_model_callback=answer_guard.make_after_model_check(harness),
+        before_tool_callback=order_in_scope,
         after_tool_callback=after_tool,
         generate_content_config=types.GenerateContentConfig(
             temperature=config.MODEL_TEMPERATURE,
@@ -237,13 +352,16 @@ def build_root_agent(harness: HarnessPlugin) -> Agent:
     )
 
 
-def build_app() -> tuple[App, HarnessPlugin]:
-    """The App the Runner runs: the agent + the harness. Compaction stays off for now (its model calls
+def build_app(card_url: str | None = None, timeout: float | None = None) -> tuple[App, HarnessPlugin]:
+    """The App the Runner runs: the agent + the harness. card_url / timeout point check_fulfilment at another
+    specialist endpoint (the evals use a dead one for the remote-failure cases). Compaction stays off for now (its model calls
     bypass the harness; review finding): investigations are a few turns. Revisit in step 7."""
     harness = HarnessPlugin(SERVICE, ALLOWED_TOOLS, build={
         "app_version": config.APP_VERSION, "model": config.ORCHESTRATOR_MODEL,
         "temperature": config.MODEL_TEMPERATURE,
         "instruction_sha": hashlib.sha256(INSTRUCTION.encode()).hexdigest()[:12],
         "embedding": f"{config.EMBEDDING_MODEL}@{config.EMBEDDING_DIMENSION}", "ranking": config.RANKING_MODEL})
-    app = App(name=config.APP_NAME, root_agent=build_root_agent(harness), plugins=[harness])
+    # Routing first: a routed step returns before the harness's model-call hook (no model call happens).
+    app = App(name=config.APP_NAME, root_agent=build_root_agent(harness, card_url, timeout),
+              plugins=[RoutingPlugin(harness), harness])
     return app, harness

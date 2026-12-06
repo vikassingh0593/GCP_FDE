@@ -36,7 +36,8 @@ import json
 from common import config
 from common.clients import bigquery_client
 from common.utils import log
-from scripts.ingest_docs import DISTANCE_TYPES, read_register, vector_search
+from orchestrator.retrieval.search import DISTANCE_TYPES, dense_leg
+from scripts.ingest_docs import read_register
 
 CATEGORIES = ("exact_id", "paraphrase")         # the golden cases that test retrieval on its own
 
@@ -78,13 +79,12 @@ def summarize(results: list[dict]) -> dict:
     }
 
 
-def evaluate(bq, cases: list[dict], current: list[str], vectors: dict[str, list[float]],
+def evaluate(cases: list[dict], current: list[str], vectors: dict[str, list[float]],
              distance_type: str, top_k: int) -> list[dict]:
     """Every case through vector search; the question vectors are embedded once, shared by all distances."""
     results = []
     for case in cases:
-        hits = vector_search(bq, case["question"], current, top_k=top_k,
-                             distance_type=distance_type, query_vector=vectors[case["id"]])
+        hits = dense_leg(vectors[case["id"]], current, top_k, distance_type)
         results.append(score(case, documents(hits)))
     return results
 
@@ -152,7 +152,7 @@ def main() -> None:
     else:
         for distance_type in (DISTANCE_TYPES if args.distance == "all" else (args.distance,)):
             summaries[distance_type] = report(distance_type, args.top_k,
-                                              evaluate(bq, cases, current, vectors, distance_type, args.top_k))
+                                              evaluate(cases, current, vectors, distance_type, args.top_k))
 
     if len(summaries) > 1:
         width = max(len(name) for name in summaries)

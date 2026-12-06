@@ -12,7 +12,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from common import masking
-from orchestrator.tools import events, knowledge, orders, query
+from common import bq
+from orchestrator.tools import events, knowledge, orders
 
 NOW = datetime.now(timezone.utc)
 
@@ -25,8 +26,8 @@ def ago(hours: float) -> datetime:
 def rows(monkeypatch):
     """Replace run_query: each call returns the next list from the queue."""
     queue: list[list[dict]] = []
-    monkeypatch.setattr(query, "run_query", lambda sql, params, source: queue.pop(0))
-    monkeypatch.setattr(query, "table_loaded_at", lambda name, source: ago(0.5))
+    monkeypatch.setattr(bq, "run_query", lambda sql, params, source: queue.pop(0))
+    monkeypatch.setattr(bq, "table_loaded_at", lambda name, source: ago(0.5))
     return queue
 
 
@@ -72,9 +73,9 @@ def test_query_failure_becomes_the_tools_result(monkeypatch):
     failure = {"status": "error", "error_type": "timeout", "retryable": True, "message": "slow"}
 
     def fail(sql, params, source):
-        raise query.QueryFailed(failure)
+        raise bq.QueryFailed(failure)
 
-    monkeypatch.setattr(query, "run_query", fail)
+    monkeypatch.setattr(bq, "run_query", fail)
     assert orders.get_order("ORD-78421") is failure
 
 
@@ -91,6 +92,7 @@ def test_carrier_weather_hold_with_a_late_event(rows):
     d = events.get_carrier_events("ORD-78433")["data"]
     assert d["latest_exception_code"] == "WX-HOLD" and d["has_pickup"] is True
     assert d["silent"] is False and d["late_events"] == ["CE-EXCEPTION"]
+    assert "latest EXCEPTION WX-HOLD at Nagpur hub" in d["summary"] and "CE-EXCEPTION EXCEPTION received 6 h" in d["summary"]
 
 
 def test_carrier_silent_after_48_hours_but_never_once_delivered(rows):
@@ -128,6 +130,7 @@ def test_before_after_consistent_with_the_change(rows, no_runbook):
     d = events.compare_before_after_change("CHG-2311")["data"]
     assert d["pattern"] == "consistent_with_change" and d["reason_code_compared"] == "ALLOC-E107"
     assert d["after"]["failed"] == ["C", "D"] and d["runbook"]["doc_key"] == "RB-CHG-006@v1"
+    assert "2 of 2 orders failed with ALLOC-E107 (C, D)" in d["summary"] and "Before it: 2 orders, 0 failed (A, B)" in d["summary"]
 
 
 def test_before_after_failures_before_the_change_mean_no_clear_pattern(rows, no_runbook):

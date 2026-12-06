@@ -85,7 +85,6 @@ EVAL_DIR = OUTPUT_DIR / "eval"        # evaluation runs
 # -----------------------------------------------------------------------------
 
 PROJECT_ID = _required("GOOGLE_CLOUD_PROJECT")
-QUOTA_PROJECT_ID = _str("GOOGLE_CLOUD_QUOTA_PROJECT", PROJECT_ID)
 
 VERTEX_LOCATION = _str("GOOGLE_CLOUD_LOCATION", "global")       # Gemini
 EMBEDDING_LOCATION = _str("EMBEDDING_LOCATION", "us-central1")
@@ -184,15 +183,6 @@ CARRIER_SILENCE_HOURS = _int("CARRIER_SILENCE_HOURS", 48)
 
 
 # -----------------------------------------------------------------------------
-# Cache (Gate 10): inventory and the final answer are never cached
-# -----------------------------------------------------------------------------
-
-ORDER_CACHE_TTL_SECONDS = _int("ORDER_CACHE_TTL_SECONDS", 0)
-RETRIEVAL_CACHE_TTL_SECONDS = _int("RETRIEVAL_CACHE_TTL_SECONDS", 86400)
-QUERY_EMBEDDING_CACHE_TTL_SECONDS = _int("QUERY_EMBEDDING_CACHE_TTL_SECONDS", 2592000)
-
-
-# -----------------------------------------------------------------------------
 # Harness budgets (Gate 11): per invocation, enforced in code
 # -----------------------------------------------------------------------------
 
@@ -211,7 +201,8 @@ REQUEST_DEADLINE_SECONDS = _int("REQUEST_DEADLINE_SECONDS", 105)
 # -----------------------------------------------------------------------------
 
 APP_NAME = _str("APP_NAME", "capstone_agentic_vks")
-APP_VERSION = "1.2.0"          # recorded on every trace row; bump with each change to code or instructions
+APP_VERSION = "2.0.0"          # recorded on every trace row; bump with each change to code or instructions
+#   2.0.0  the rebuild (steps 1-8)
 
 WEB_HOST = _str("WEB_HOST", "127.0.0.1")
 WEB_PORT = _int("WEB_PORT", 8080)
@@ -234,11 +225,6 @@ SESSION_DB_FILE = (ROOT / _str("SESSION_DB_FILE", "output/sessions.db")).resolve
 # Only for SESSION_BACKEND=vertex (production step): the Agent Engine that holds sessions.
 VERTEX_AGENT_ENGINE_ID = _str("VERTEX_AGENT_ENGINE_ID", "")
 AGENT_ENGINE_LOCATION = _str("AGENT_ENGINE_LOCATION", "us-central1")
-
-# Context budget (Gate 9): after this many turns, older turns are summarized
-# (evidence values are kept word for word); the last COMPACTION_OVERLAP turns stay as they are.
-COMPACTION_INTERVAL = _int("COMPACTION_INTERVAL", 4)
-COMPACTION_OVERLAP = _int("COMPACTION_OVERLAP", 1)
 
 LAB_ENVIRONMENT = _str("LAB_ENVIRONMENT", "training")
 IDENTITY_SALT = _required("IDENTITY_SALT")                      # never logged
@@ -275,9 +261,6 @@ def _check() -> None:
         problems.append(f"SESSION_BACKEND must be local_sqlite or vertex, got {SESSION_BACKEND!r}")
     if SESSION_BACKEND == "vertex" and not VERTEX_AGENT_ENGINE_ID:
         problems.append("SESSION_BACKEND=vertex needs VERTEX_AGENT_ENGINE_ID")
-    if not 0 <= COMPACTION_OVERLAP < COMPACTION_INTERVAL:
-        problems.append(f"need 0 <= COMPACTION_OVERLAP < COMPACTION_INTERVAL, "
-                        f"got {COMPACTION_OVERLAP} and {COMPACTION_INTERVAL}")
     for name, value in (
         ("ORDER_MAX_AGE_MINUTES", ORDER_MAX_AGE_MINUTES),
         ("INVENTORY_MAX_AGE_MINUTES", INVENTORY_MAX_AGE_MINUTES),
@@ -294,9 +277,6 @@ def _check() -> None:
         if value <= 0:
             problems.append(f"{name} must be positive, got {value}")
     for name, value in (
-        ("ORDER_CACHE_TTL_SECONDS", ORDER_CACHE_TTL_SECONDS),
-        ("RETRIEVAL_CACHE_TTL_SECONDS", RETRIEVAL_CACHE_TTL_SECONDS),
-        ("QUERY_EMBEDDING_CACHE_TTL_SECONDS", QUERY_EMBEDDING_CACHE_TTL_SECONDS),
         ("MAX_FAILURES_PER_INVOCATION", MAX_FAILURES_PER_INVOCATION),
     ):
         if value < 0:
@@ -371,6 +351,5 @@ def summary() -> dict:
         "services": {"web": f"{WEB_HOST}:{WEB_PORT}", "specialist_card": FULFILMENT_AGENT_CARD_URL,
                      "specialist_timeout_s": FULFILMENT_TIMEOUT_SECONDS},
         "sessions": SESSION_BACKEND,
-        "compaction": {"interval": COMPACTION_INTERVAL, "overlap": COMPACTION_OVERLAP},
         "environment": LAB_ENVIRONMENT,
     }

@@ -13,7 +13,7 @@ from google.adk.sessions import DatabaseSessionService, InMemorySessionService
 
 from common import config, results
 from orchestrator import identity
-from orchestrator.tools import query
+from common import bq
 from tests.test_harness_offline import ScriptedLlm
 
 ORDER_ROW = {"order_id": "ORD-78421", "order_type": "B2C", "shipping_city": "Bengaluru", "sku": "SKU-74512",
@@ -27,15 +27,14 @@ REAL_ID = results.evidence_id("ORD", "ORD-78421")
 def offline(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setattr(config, "TRACES_DIR", tmp_path / "traces")
-    monkeypatch.setattr(query, "run_query", lambda sql, params, source: [ORDER_ROW])
+    monkeypatch.setattr(bq, "run_query", lambda sql, params, source: [] if "carrier" in source else [ORDER_ROW])
 
 
 def make_runtime(session_service=None, script=None):
     from orchestrator.runtime import Runtime
 
     rt = Runtime(session_service=session_service or InMemorySessionService())
-    rt.app.root_agent.model = ScriptedLlm(model="scripted", script=script or [
-        {"name": "get_order", "args": {"order_id": "ORD-78421"}},
+    rt.app.root_agent.model = ScriptedLlm(model="scripted", script=script or [         # get_order is routed in code
         f"OUTCOME: check_next\nCAUSE: none\nFULFILABLE: not_applicable\nANSWER: Shipped [{REAL_ID}] "
         "[EV-ORD-ORD-00000-ffffff]. Call +91 98000 78401."])
     return rt
@@ -83,7 +82,7 @@ def test_a_turn_through_the_api_returns_the_answer_warnings_and_trace(client):
     me = sign_in(client, "a@example.com")
     sid = client.post("/api/sessions", headers=me).json()["session_id"]
     r = client.post("/api/chat", headers=me, json={"session_id": sid, "message": "Why is ORD-78421 late?"}).json()
-    assert r["header"]["outcome"] == "check_next" and r["trace"]["tool_calls"] == 1
+    assert r["header"]["outcome"] == "check_next" and r["trace"]["tools"][0]["tool"] == "get_order"
     assert any("Unverified evidence IDs" in w for w in r["warnings"])
     assert "[phone]" in r["answer"] and "98000" not in r["answer"]                    # masked
     assert client.get(f"/api/traces/{r['correlation_id']}", headers=me).status_code == 200
@@ -139,7 +138,7 @@ def test_a_deadline_answer_is_saved_in_the_session(monkeypatch):
         return [ORDER_ROW]
 
     rt = make_runtime()                    # built first: the policy refuses a deadline below its 90 s budget
-    monkeypatch.setattr(query, "run_query", slow)
+    monkeypatch.setattr(bq, "run_query", slow)
     monkeypatch.setattr(runtime_module.config, "REQUEST_DEADLINE_SECONDS", 1)
 
     async def go():

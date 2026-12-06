@@ -800,44 +800,10 @@ def save_chunks(bq, rows: list[dict]) -> str:
 # 8. Verify
 # -----------------------------------------------------------------------------
 
-DISTANCE_TYPES = ("COSINE", "DOT_PRODUCT", "EUCLIDEAN")    # what BigQuery VECTOR_SEARCH supports
-
-
-def vector_search(bq, question: str, doc_keys: list[str] | None = None, top_k: int = PROBE_TOP_K,
-                  distance_type: str = "COSINE", query_vector: list[float] | None = None) -> list[dict]:
-    """The top_k chunks closest to a question, with BigQuery VECTOR_SEARCH (cosine by default).
-
-    doc_keys limits the search to those documents (e.g. the register's current versions); None
-    searches everything. The filter is an array parameter, not a JOIN: VECTOR_SEARCH rejects a
-    JOIN in its base query. query_vector skips embedding the question again (evaluations compare
-    several distance types on the same question).
-    """
-    from google.cloud import bigquery
-    from orchestrator.retrieval import embeddings
-
-    if distance_type not in DISTANCE_TYPES:
-        raise ValueError(f"distance_type must be one of {DISTANCE_TYPES}, got {distance_type!r}")
-    table = config.table_id(config.BQ_DOC_CHUNKS_TABLE)
-    where = "WHERE doc_key IN UNNEST(@doc_keys)" if doc_keys is not None else ""
-    sql = f"""
-        SELECT base.chunk_id, base.doc_key, base.section, distance
-        FROM VECTOR_SEARCH(
-          (SELECT chunk_id, doc_key, section, embedding FROM `{table}` {where}),
-          'embedding',
-          (SELECT @query AS embedding),
-          top_k => {int(top_k)},
-          distance_type => '{distance_type}')
-        ORDER BY distance"""
-    vector = query_vector if query_vector is not None else embeddings.embed(question, embeddings.QUERY)
-    params = [bigquery.ArrayQueryParameter("query", "FLOAT64", vector)]
-    if doc_keys is not None:
-        params.append(bigquery.ArrayQueryParameter("doc_keys", "STRING", doc_keys))
-    return [dict(r) for r in bq.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result()]
-
-
 def verify(bq, register: list[dict], rows: list[dict]) -> None:
     """The table holds what was written, and search finds what it should. Lists every problem at once."""
-    from google.cloud import bigquery
+    from orchestrator.retrieval import embeddings
+    from orchestrator.retrieval.search import dense_leg
 
     problems = []
     table = config.table_id(config.BQ_DOC_CHUNKS_TABLE)
@@ -871,7 +837,7 @@ def verify(bq, register: list[dict], rows: list[dict]) -> None:
     # b. Probe searches, limited to the register's current versions, as search will be.
     current = [doc["doc_key"] for doc in register if doc["status"] == "current"]
     for name, question, expected in PROBES:
-        found = [hit["doc_key"] for hit in vector_search(bq, question, current)]
+        found = [hit["doc_key"] for hit in dense_leg(embeddings.embed(question, embeddings.QUERY), current, PROBE_TOP_K)]
         rank = found.index(expected) + 1 if expected in found else None
         log("ok" if rank else "FAIL", f"probe {name:18} -> {expected} at rank {rank or '-'}  {found}")
         if not rank:
@@ -880,8 +846,9 @@ def verify(bq, register: list[dict], rows: list[dict]) -> None:
     # c. The superseded version: never returned with the filter. Without the filter it should
     #    show up, which proves the filter is what keeps it out (not luck).
     name, question, superseded = SUPERSEDED_PROBE
-    filtered = [hit["doc_key"] for hit in vector_search(bq, question, current)]
-    unfiltered = [hit["doc_key"] for hit in vector_search(bq, question, None)]
+    vector = embeddings.embed(question, embeddings.QUERY)
+    filtered = [hit["doc_key"] for hit in dense_leg(vector, current, PROBE_TOP_K)]
+    unfiltered = [hit["doc_key"] for hit in dense_leg(vector, None, PROBE_TOP_K)]
     if superseded in filtered:
         problems.append(f"superseded {superseded} came back although search keeps only current versions")
     log("FAIL" if superseded in filtered else "ok",
@@ -895,12 +862,11 @@ def verify(bq, register: list[dict], rows: list[dict]) -> None:
 # -----------------------------------------------------------------------------
 
 def main() -> None:
-    from google.cloud import bigquery, storage
+    from common.clients import bigquery_client, storage_client
 
     started = time.monotonic()
     print(f"project {config.PROJECT_ID} | dataset {config.BQ_DATASET} | bucket gs://{config.GCS_BUCKET}\n")
-    bq = bigquery.Client(project=config.PROJECT_ID, location=config.BIGQUERY_LOCATION)
-    gcs = storage.Client(project=config.PROJECT_ID)
+    bq, gcs = bigquery_client(), storage_client()
 
     log("step", "1. register")
     register = read_register(bq)

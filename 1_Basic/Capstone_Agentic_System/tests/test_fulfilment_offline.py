@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 import socket
 import threading
 import time
@@ -28,9 +29,10 @@ def inventory(on_hand, reserved, fresh=True, **over):
     available = on_hand - reserved
     can = None if not fresh else available >= 40
     short = None if can in (True, None) else ("true_shortage" if on_hand < 40 else "reserved_stock")
+    snapshot = datetime.now(timezone.utc) - timedelta(minutes=10)
     res = results.ok("INV", "WH-BLR-01/SKU-74512", "t", {
         "warehouse_id": "WH-BLR-01", "sku": "SKU-74512", "required_quantity": 40, "on_hand": on_hand,
-        "reserved": reserved, "available": available, "can_fulfil": can, "shortfall_reason": short, **over})
+        "reserved": reserved, "available": available, "can_fulfil": can, "shortfall_reason": short, **over}, feed="inventory", source_time=snapshot)
     res["freshness"] = "fresh" if fresh else "stale"
     return res
 
@@ -142,6 +144,8 @@ def test_round_trip_over_a2a_carries_the_correlation_id(server):
     r = asyncio.run(tool("ORD-78421", ctx))
     assert r["status"] == "ok" and r["data"]["verdict"] == "no" and r["data"]["reason"] == "true_shortage"
     assert r["data"]["alternatives"] == [{"warehouse_id": "WH-DEL-01", "available": 55}]
+    assert "7 on hand, 0 reserved, 7 available; 40 ordered" in r["data"]["summary"]
+    assert "WH-DEL-01 has 55 available" in r["data"]["summary"] and "snapshot 10 minutes old (fresh)" in r["data"]["summary"]
     row = json.loads((tmp / "traces" / "fulfilment_specialist.jsonl").read_text().splitlines()[-1])
     assert row["correlation_id"] == request.correlation_id                     # same ID on both sides
     assert row["tool_calls"] == 4 and row["termination"] == "NORMAL"

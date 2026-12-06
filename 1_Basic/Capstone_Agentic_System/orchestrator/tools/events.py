@@ -11,8 +11,7 @@ from __future__ import annotations
 
 import re
 
-from common import config, freshness, inputs, results
-from orchestrator.tools import query
+from common import bq, config, freshness, inputs, results
 
 FEED_LAG_HOURS = 2.0                       # a carrier event received later than this is "late" (RB-CAR-003)
 SCOPE = re.compile(r"^(WH-[A-Z]{3}-\d{2}|carrier:[A-Za-z][A-Za-z .-]{1,38}|ALL)$")
@@ -43,7 +42,7 @@ def get_carrier_events(order_id: str) -> dict:
     order_id, problem = inputs.check_id("order_id", order_id)
     if problem:
         return results.error(source, "invalid_argument", problem)
-    table = query.table("carrier_events")
+    table = bq.table("carrier_events")
     sql = f"""
         SELECT event_id, carrier, tracking_number, event_code, exception_code, description, location,
                event_at, received_at, (SELECT MAX(received_at) FROM `{table}`) AS feed_watermark
@@ -51,8 +50,8 @@ def get_carrier_events(order_id: str) -> dict:
         WHERE order_id = @order_id
         ORDER BY event_at, event_id"""
     try:
-        rows = query.run_query(sql, [query.param("order_id", order_id)], source)
-    except query.QueryFailed as failed:
+        rows = bq.run_query(sql, [bq.param("order_id", order_id)], source)
+    except bq.QueryFailed as failed:
         return failed.result
     if not rows:
         return results.not_found("CAR", order_id, source,
@@ -80,6 +79,13 @@ def get_carrier_events(order_id: str) -> dict:
         "silent": not delivered and (latest["hours_ago"] or 0) > config.CARRIER_SILENCE_HOURS,
         "late_events": [e["event_id"] for e in events if e["late_event"]],
     }
+    late = "; ".join(f"{e['event_id']} {e['event_code']} received {e['feed_lag_hours']:.0f} h after it happened"
+                     for e in events if e["late_event"])
+    data["summary"] = (f"{data['carrier']}: latest {latest['event_code']}"
+                       f"{' ' + latest['exception_code'] if latest['exception_code'] else ''} at {latest['location']}, "
+                       f"{latest['hours_ago']:.0f} hours ago. Pickup {'recorded' if data['has_pickup'] else 'NOT recorded'}. "
+                       f"{'Delivered. ' if delivered else ''}{'Silent for over ' + str(config.CARRIER_SILENCE_HOURS) + ' hours. ' if data['silent'] else ''}"
+                       f"Late events: {late or 'none'}.")
     return results.ok("CAR", order_id, source, data, feed="carrier_events",
                       source_time=rows[0]["feed_watermark"], now=now)
 
@@ -105,15 +111,15 @@ def get_warehouse_events(warehouse_id: str, days: int = 14) -> dict:
     days = _days(days)
     sql = f"""
         SELECT event_id, event_type, severity, description, started_at, ended_at
-        FROM `{query.table("warehouse_events")}`
+        FROM `{bq.table("warehouse_events")}`
         WHERE warehouse_id = @warehouse_id
           AND (ended_at IS NULL OR started_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY))
         ORDER BY started_at DESC"""
     try:
-        rows = query.run_query(sql, [query.param("warehouse_id", warehouse_id),
-                                     query.param("days", days, "INT64")], source)
-        watermark = query.table_loaded_at("warehouse_events", source)
-    except query.QueryFailed as failed:
+        rows = bq.run_query(sql, [bq.param("warehouse_id", warehouse_id),
+                                     bq.param("days", days, "INT64")], source)
+        watermark = bq.table_loaded_at("warehouse_events", source)
+    except bq.QueryFailed as failed:
         return failed.result
 
     now = freshness.now_utc()
@@ -154,14 +160,14 @@ def get_recent_changes(scope: str, days: int = 14) -> dict:
     days = _days(days)
     sql = f"""
         SELECT change_id, changed_at, system, scope, change_type, description, changed_by, ticket
-        FROM `{query.table("change_log")}`
+        FROM `{bq.table("change_log")}`
         WHERE scope IN (@scope, 'ALL')
           AND changed_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
         ORDER BY changed_at DESC"""
     try:
-        rows = query.run_query(sql, [query.param("scope", scope), query.param("days", days, "INT64")], source)
-        watermark = query.table_loaded_at("change_log", source)
-    except query.QueryFailed as failed:
+        rows = bq.run_query(sql, [bq.param("scope", scope), bq.param("days", days, "INT64")], source)
+        watermark = bq.table_loaded_at("change_log", source)
+    except bq.QueryFailed as failed:
         return failed.result
 
     now = freshness.now_utc()
@@ -180,7 +186,7 @@ def change_runbook() -> dict | None:
     search words: who decides a rollback must not depend on how a search is worded."""
     register = config.table_id(config.BQ_DOCUMENT_REGISTER_TABLE)
     chunks = config.table_id(config.BQ_DOC_CHUNKS_TABLE)
-    rows = query.run_query(f"""
+    rows = bq.run_query(f"""
         SELECT c.doc_key, c.title, c.section, c.text
         FROM `{chunks}` AS c
         WHERE c.doc_key IN (
@@ -212,10 +218,10 @@ def compare_before_after_change(change_id: str, window_hours: int = 48) -> dict:
         return results.error(source, "invalid_argument", problem)
     window_hours = max(6, inputs.positive_int(window_hours, maximum=24 * 7) or 48)
     try:
-        changes = query.run_query(f"""
+        changes = bq.run_query(f"""
             SELECT change_id, changed_at, scope, description, changed_by
-            FROM `{query.table("change_log")}` WHERE change_id = @change_id""",
-            [query.param("change_id", change_id)], source)
+            FROM `{bq.table("change_log")}` WHERE change_id = @change_id""",
+            [bq.param("change_id", change_id)], source)
         if not changes:
             return results.not_found("CMP", change_id, source, f"No change {change_id} in the change log.")
         change = changes[0]
@@ -225,17 +231,17 @@ def compare_before_after_change(change_id: str, window_hours: int = 48) -> dict:
                 "note": "Not a warehouse change, so there is no warehouse before/after group to compare."})
 
         # The latest snapshot per order (snapshots appended over time must not be counted twice).
-        orders = query.run_query(f"""
+        orders = bq.run_query(f"""
             SELECT order_id, status, status_reason_code, placed_at, extracted_at
-            FROM `{query.table("orders")}`
+            FROM `{bq.table("orders")}`
             WHERE warehouse_id = @warehouse_id
               AND placed_at BETWEEN TIMESTAMP_SUB(@at, INTERVAL @w HOUR) AND TIMESTAMP_ADD(@at, INTERVAL @w HOUR)
             QUALIFY ROW_NUMBER() OVER (PARTITION BY order_id ORDER BY extracted_at DESC) = 1
             ORDER BY placed_at""",
-            [query.param("warehouse_id", change["scope"]), query.param("at", change["changed_at"], "TIMESTAMP"),
-             query.param("w", window_hours, "INT64")], source)
+            [bq.param("warehouse_id", change["scope"]), bq.param("at", change["changed_at"], "TIMESTAMP"),
+             bq.param("w", window_hours, "INT64")], source)
         runbook = change_runbook()
-    except query.QueryFailed as failed:
+    except bq.QueryFailed as failed:
         return failed.result
 
     # Compare only the failure the change could cause: the reason code most common among stuck
@@ -261,11 +267,17 @@ def compare_before_after_change(change_id: str, window_hours: int = 48) -> dict:
         pattern = "no_clear_pattern"
 
     now = freshness.now_utc()
+    hours = freshness.hours_ago(at, now)
+    ids = lambda xs: ", ".join(xs) or "none"                                  # noqa: E731
+    summary = (f"{change_id} at {change['scope']} was made {hours:.0f} hours ago by {change['changed_by']}. "
+               f"After it: {after['failed_count']} of {after['count']} orders failed with {focus or 'no stuck code'} "
+               f"({ids(after['failed'])}). Before it: {before['count']} orders, {before['failed_count']} failed "
+               f"({ids(before['orders'])}). Pattern: {pattern}.")
     data = {"change_id": change_id, "warehouse_id": change["scope"], "description": change["description"],
             "owner": change["changed_by"], "changed_at": results.iso(at),
             "change_hours_ago": freshness.hours_ago(at, now), "window_hours": window_hours,
             "reason_code_compared": focus, "before": before, "after": after, "pattern": pattern,
-            "runbook": runbook,
+            "runbook": runbook, "summary": summary,
             "note": "Only consistent_with_change supports naming the change as the likely cause. "
                     "The rollback decision belongs to the change owner."}
     newest = max((o["extracted_at"] for o in orders), default=None)

@@ -21,12 +21,11 @@ Rules for every leg:
     parameter: VECTOR_SEARCH rejects a JOIN). A superseded runbook can never come back.
   - Cosine distance is computed by BigQuery, next to the data (docs/evaluation.md).
   - Errors are raised, never fail(): this runs inside the agent.
-  - Every cloud call has a time limit (BigQuery 20 s, Ranking API 15 s, embedding
-    MODEL_TIMEOUT_SECONDS): a stalled request fails fast instead of waiting through the
+  - Every cloud call has a time limit (BigQuery 20 s through common/bq.py, Ranking API 15 s,
+    embedding MODEL_TIMEOUT_SECONDS): a stalled request fails fast instead of waiting through the
     client's own retries for ten minutes. A slow ranker degrades search; it never hangs it.
 
-The dense SQL matches scripts/ingest_docs.vector_search (step 8's probes); search keeps its own
-copy so the agent never imports the ingest script.
+dense_leg is also what ingest's step 8 probes and the retrieval evaluation use (one vector search).
 """
 
 from __future__ import annotations
@@ -34,17 +33,17 @@ from __future__ import annotations
 import re
 import time
 
-from common import config
-from common.clients import bigquery_client, rank_client
+from common import bq, config
+from common.clients import rank_client
 
 FETCH_K = config.TOP_K        # chunks fetched per leg, before grouping (20)
 RRF_K = 60                    # the usual RRF constant: a rank r adds 1 / (RRF_K + r)
 REGISTER_TTL_SECONDS = 60     # how long the current-versions list is reused
-BIGQUERY_TIMEOUT_SECONDS = 20 # per query (same limit as orchestrator/tools/query.py)
 RANK_TIMEOUT_SECONDS = 15     # per Ranking API call; past it, search degrades to exact-code matches
 # An exact code or ID: PAY-H205, RB-CAR-003, WX-HOLD, ALLOC-E107, PM-2026-009. Case-sensitive on
 # purpose: upper-casing the question would turn ordinary words like "re-route" into "codes".
 CODE = re.compile(r"\b[A-Z]{2,}(?:-[A-Z0-9]+)+\b")
+DISTANCE_TYPES = ("COSINE", "DOT_PRODUCT", "EUCLIDEAN")    # what BigQuery VECTOR_SEARCH supports
 CHUNK_COLUMNS = ("chunk_id", "doc_key", "doc_id", "title", "section", "text")
 
 _current: tuple[float, list[str]] | None = None      # (read at, doc_keys)
@@ -63,9 +62,9 @@ def current_doc_keys() -> list[str]:
     if _current and time.monotonic() - _current[0] < REGISTER_TTL_SECONDS:
         return _current[1]
     table = config.table_id(config.BQ_DOCUMENT_REGISTER_TABLE)
-    rows = bigquery_client().query(f"""
+    rows = bq.run_query(f"""
         SELECT CONCAT(doc_id, '@v', version) AS doc_key FROM `{table}`
-        WHERE status = 'current' ORDER BY doc_key""").result(timeout=BIGQUERY_TIMEOUT_SECONDS)
+        WHERE status = 'current' ORDER BY doc_key""", [], "search")
     keys = [row["doc_key"] for row in rows]
     if not keys:
         raise RuntimeError(f"{table} lists no current documents: nothing can be searched")
@@ -77,26 +76,32 @@ def current_doc_keys() -> list[str]:
 # The two legs
 # -----------------------------------------------------------------------------
 
-def dense_leg(query_vector: list[float], doc_keys: list[str], top_k: int = FETCH_K) -> list[dict]:
-    """The top_k chunks closest to the question vector (COSINE, computed by BigQuery), within doc_keys."""
-    from google.cloud import bigquery
+def dense_leg(query_vector: list[float], doc_keys: list[str] | None, top_k: int = FETCH_K,
+              distance_type: str = "COSINE") -> list[dict]:
+    """The top_k chunks closest to the question vector (computed by BigQuery), within doc_keys.
 
+    doc_keys None searches every version (only ingest's superseded probe does that, to prove the
+    filter is what keeps old versions out). The filter is an array parameter, not a JOIN:
+    VECTOR_SEARCH rejects a JOIN in its base query.
+    """
+    if distance_type not in DISTANCE_TYPES:
+        raise ValueError(f"distance_type must be one of {DISTANCE_TYPES}, got {distance_type!r}")
     table = config.table_id(config.BQ_DOC_CHUNKS_TABLE)
     columns = ", ".join(CHUNK_COLUMNS)
+    where = "WHERE doc_key IN UNNEST(@doc_keys)" if doc_keys is not None else ""
     sql = f"""
         SELECT {", ".join(f"base.{c}" for c in CHUNK_COLUMNS)}, distance
         FROM VECTOR_SEARCH(
-          (SELECT {columns}, embedding FROM `{table}` WHERE doc_key IN UNNEST(@doc_keys)),
+          (SELECT {columns}, embedding FROM `{table}` {where}),
           'embedding',
           (SELECT @query AS embedding),
           top_k => {int(top_k)},
-          distance_type => 'COSINE')
+          distance_type => '{distance_type}')
         ORDER BY distance"""
-    params = [bigquery.ArrayQueryParameter("query", "FLOAT64", query_vector),
-              bigquery.ArrayQueryParameter("doc_keys", "STRING", doc_keys)]
-    rows = bigquery_client().query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result(
-        timeout=BIGQUERY_TIMEOUT_SECONDS)
-    return [dict(row) for row in rows]
+    params = [bq.array_param("query", "FLOAT64", query_vector)]
+    if doc_keys is not None:
+        params.append(bq.array_param("doc_keys", "STRING", doc_keys))
+    return bq.run_query(sql, params, "search")
 
 
 def codes_in(question: str) -> list[str]:
@@ -112,8 +117,6 @@ def lexical_leg(codes: list[str], doc_keys: list[str], top_k: int = FETCH_K) -> 
     """
     if not codes:
         return []
-    from google.cloud import bigquery
-
     table = config.table_id(config.BQ_DOC_CHUNKS_TABLE)
     columns = ", ".join(CHUNK_COLUMNS)
     sql = f"""
@@ -126,11 +129,8 @@ def lexical_leg(codes: list[str], doc_keys: list[str], top_k: int = FETCH_K) -> 
         WHERE score > 0
         ORDER BY score DESC, chunk_id
         LIMIT {int(top_k)}"""
-    params = [bigquery.ArrayQueryParameter("codes", "STRING", codes),
-              bigquery.ArrayQueryParameter("doc_keys", "STRING", doc_keys)]
-    rows = bigquery_client().query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result(
-        timeout=BIGQUERY_TIMEOUT_SECONDS)
-    return [dict(row) for row in rows]
+    return bq.run_query(sql, [bq.array_param("codes", "STRING", codes), bq.array_param("doc_keys", "STRING", doc_keys)],
+                        "search")
 
 
 # -----------------------------------------------------------------------------

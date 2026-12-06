@@ -1,5 +1,5 @@
 event_id,warehouse_id,event_type,severity,description,started_at,ended_at
-WHE-1041,WH-BLR-01,POWER_OUTAGE,MEDIUM,Grid power cut; generator backup engaged; outbound paused 90 minutes,2026-11-26T09:53:00Z,2026-11-26T11:23:00Z
-WHE-1046,WH-DEL-01,DOCK_CLOSED,LOW,Dock 3 closed for leveller repair; docks 1 and 2 open,2026-11-30T09:53:00Z,2026-11-30T17:53:00Z
-WHE-1050,WH-BOM-01,LABOUR_SHORTAGE,LOW,Night shift at 70% strength; picking slowed,2026-12-02T09:53:00Z,2026-12-02T21:53:00Z
-WHE-1053,WH-HYD-01,SYSTEM_DOWN,HIGH,WMS outage: pick/pack scanners and wave release unavailable; vendor investigating,2026-12-06T06:53:00Z,
+WHE-1041,WH-BLR-01,POWER_OUTAGE,MEDIUM,Grid power cut; generator backup engaged; outbound paused 90 minutes,2026-11-26T11:38:00Z,2026-11-26T13:08:00Z
+WHE-1046,WH-DEL-01,DOCK_CLOSED,LOW,Dock 3 closed for leveller repair; docks 1 and 2 open,2026-11-30T11:38:00Z,2026-11-30T19:38:00Z
+WHE-1050,WH-BOM-01,LABOUR_SHORTAGE,LOW,Night shift at 70% strength; picking slowed,2026-12-02T11:38:00Z,2026-12-02T23:38:00Z
+WHE-1053,WH-HYD-01,SYSTEM_DOWN,HIGH,WMS outage: pick/pack scanners and wave release unavailable; vendor investigating,2026-12-06T08:38:00Z,

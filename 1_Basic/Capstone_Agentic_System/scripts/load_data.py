@@ -361,10 +361,9 @@ def main() -> None:
         print("\nDry run: nothing was sent to the cloud.")
         return
 
-    from google.cloud import bigquery, storage
+    from common.clients import bigquery_client, storage_client
 
-    bq = bigquery.Client(project=config.PROJECT_ID, location=config.BIGQUERY_LOCATION)
-    gcs = storage.Client(project=config.PROJECT_ID)
+    bq, gcs = bigquery_client(), storage_client()
 
     log("step", "1. dataset and bucket")
     ensure_dataset(bq)
