@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Order Exception Control Tower</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#eef0f3,#111418);--panel:light-dark(#fff,#1a1e24);--ink:light-dark(#14171c,#e8eaee);--soft:light-dark(#5b6270,#9aa2b0);--line:light-dark(#d9dde3,#2c323b);--acc:light-dark(#0b5cad,#5aa2f0);--ok:light-dark(#1d7a46,#5fcf8e);--warn:light-dark(#a3530a,#f0a04b);--bad:light-dark(#b3261e,#f07a72);--chip:light-dark(#e6edf6,#22303f)}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column}
+button{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:6px;padding:6px 12px}
+button.primary{background:var(--acc);border-color:var(--acc);color:#fff}
+button:disabled{opacity:.5;cursor:default}
+input,textarea{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 10px;width:100%}
+header{display:flex;align-items:center;gap:16px;padding:10px 18px;border-bottom:1px solid var(--line);background:var(--panel)}
+header h1{font-size:17px;margin:0;font-weight:600}
+.status{font-size:13px;color:var(--soft);display:flex;gap:14px;margin-left:auto;align-items:center;flex-wrap:wrap}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:5px;background:var(--soft)}
+.dot.on{background:var(--ok)}.dot.off{background:var(--bad)}
+main{flex:1;display:grid;grid-template-columns:240px minmax(0,1fr) 360px;min-height:0}
+aside,section{min-height:0;overflow:auto}
+#sessions{border-right:1px solid var(--line);padding:12px}
+#sessions .item{display:block;width:100%;text-align:left;margin:6px 0;border-color:transparent;background:transparent;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#sessions .item.active{background:var(--chip);border-color:var(--line)}
+#sessions .item small{display:block;color:var(--soft)}
+#chat{display:flex;flex-direction:column}
+#log{flex:1;overflow:auto;padding:18px}
+.msg{max-width:860px;margin:0 0 14px}
+.msg.analyst{margin-left:auto;background:var(--chip);border-radius:10px;padding:8px 12px;width:fit-content}
+.answer{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.chip{font-size:12.5px;border-radius:999px;padding:2px 9px;background:var(--chip)}
+.chip b{font-weight:600}
+.answer pre{white-space:pre-wrap;font:inherit;margin:0}
+.warn{border-left:3px solid var(--warn);padding:4px 10px;margin-top:8px;font-size:13.5px;color:var(--warn)}
+.meta{display:flex;gap:10px;align-items:center;margin-top:8px;font-size:12.5px;color:var(--soft)}
+.meta button{padding:2px 8px;font-size:12.5px}
+.draft{border:1px solid var(--warn);border-radius:10px;padding:12px 14px;background:var(--panel)}
+.draft dl{display:grid;grid-template-columns:110px minmax(0,1fr);gap:4px 10px;margin:8px 0}
+.draft dt{color:var(--soft)}.draft dd{margin:0}
+form#ask{display:flex;gap:8px;padding:12px 18px;border-top:1px solid var(--line);background:var(--panel)}
+form#ask textarea{resize:none;height:44px}
+#inspector{border-left:1px solid var(--line);padding:14px;font-size:13.5px}
+#inspector h2{font-size:15px;margin:0 0 8px}
+#inspector table{width:100%;border-collapse:collapse;margin:8px 0}
+#inspector td,#inspector th{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line);vertical-align:top}
+#inspector th{color:var(--soft);font-weight:500}
+.bar{height:6px;background:var(--chip);border-radius:3px;overflow:hidden;margin-top:2px}
+.bar i{display:block;height:100%;background:var(--acc)}
+.timeline{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--soft);white-space:pre-wrap;overflow-wrap:anywhere}
+#signin{max-width:380px;margin:12vh auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:24px}
+#signin h2{margin:0 0 4px}#signin p{color:var(--soft);margin:0 0 16px;font-size:13.5px}
+#signin label{display:block;margin:10px 0 4px;font-size:13.5px}
+.err{color:var(--bad);font-size:13.5px;margin-top:8px}
+.empty{color:var(--soft);padding:30px;text-align:center}
+@media(max-width:1000px){main{grid-template-columns:200px minmax(0,1fr)}#inspector{display:none}#inspector.open{display:block;position:fixed;inset:60px 0 0 auto;width:min(380px,100%);background:var(--panel);z-index:2;overflow:auto}}
+@media(max-width:640px){main{grid-template-columns:minmax(0,1fr)}#sessions{display:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Order Exception Control Tower</h1>
+  <div class="status">
+    <span id="specialist"><span class="dot"></span>Fulfilment Specialist</span>
+    <span id="who"></span>
+    <button id="signout" hidden>Sign out</button>
+  </div>
+</header>
+
+<div id="signin">
+  <h2>Sign in</h2>
+  <p>Training identity: the email isn't verified. Your sessions are kept under a pseudonymous ID; your name and email are never stored or sent to the model.</p>
+  <form id="identify">
+    <label for="name">Name</label><input id="name" autocomplete="name" required minlength="2">
+    <label for="email">Email</label><input id="email" type="email" autocomplete="email" required>
+    <div style="margin-top:16px"><button class="primary" type="submit">Continue</button></div>
+    <div class="err" id="signin-err"></div>
+  </form>
+</div>
+
+<main id="app" hidden>
+  <aside id="sessions">
+    <button class="primary" id="new" style="width:100%">New investigation</button>
+    <div id="session-list"></div>
+  </aside>
+  <section id="chat">
+    <div id="log"><div class="empty">Ask about an order, e.g. “Why is ORD-78421 delayed?”, or about a procedure, e.g. “What does PAY-H205 mean?”</div></div>
+    <form id="ask">
+      <textarea id="question" placeholder="Ask about an order or a procedure" maxlength="2000"></textarea>
+      <button class="primary" id="send" type="submit">Ask</button>
+    </form>
+  </section>
+  <aside id="inspector"><h2>Trace inspector</h2><p style="color:var(--soft)">Choose “Inspect” under an answer to see how it was produced: the tools, the budgets, the evidence and any correction by code.</p></aside>
+</main>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+let token = null, current = null;
+try { token = sessionStorage.getItem("token"); } catch (e) {}
+
+async function call(path, body, method) {
+  const res = await fetch(path, {method: method || (body ? "POST" : "GET"),
+    headers: {"Content-Type": "application/json", ...(token ? {"X-Analyst-Token": token} : {})},
+    body: body ? JSON.stringify(body) : undefined});
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) { signOut(); throw new Error(data.detail || "Sign in again."); }
+  if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
+  return data;
+}
+
+async function runtimeStatus() {
+  try {
+    const r = await call("/api/runtime");
+    const s = $("specialist"); s.firstChild.className = "dot " + (r.specialist_reachable ? "on" : "off");
+    s.title = r.specialist_reachable ? "reachable" : "not reachable: stock checks will be unavailable";
+  } catch (e) {}
+}
+
+function signOut() {
+  token = null; current = null;
+  try { sessionStorage.removeItem("token"); } catch (e) {}
+  $("app").hidden = true; $("signin").hidden = false; $("signout").hidden = true; $("who").textContent = "";
+}
+
+$("identify").addEventListener("submit", async ev => {
+  ev.preventDefault(); $("signin-err").textContent = "";
+  try {
+    const r = await call("/api/identify", {full_name: $("name").value, email: $("email").value});
+    token = r.token; try { sessionStorage.setItem("token", token); sessionStorage.setItem("name", r.display_name); } catch (e) {}
+    start(r.display_name, r.sessions);
+  } catch (e) { $("signin-err").textContent = e.message; }
+});
+$("signout").addEventListener("click", signOut);
+
+function start(name, sessions) {
+  $("signin").hidden = true; $("app").hidden = false; $("signout").hidden = false;
+  $("who").textContent = name ? `Signed in: ${name}` : "";
+  renderSessions(sessions);
+  if (sessions.length) openSession(sessions[0].session_id); else newSession();
+}
+
+function renderSessions(list) {
+  const box = $("session-list"); box.replaceChildren();
+  for (const s of list) {
+    const b = el("button", "item" + (s.session_id === current ? " active" : ""), s.title);
+    b.append(el("small", null, s.current_order || "no order yet"));
+    b.addEventListener("click", () => openSession(s.session_id));
+    box.append(b);
+  }
+}
+async function refreshSessions() { renderSessions((await call("/api/sessions")).sessions); }
+
+async function newSession() {
+  const s = await call("/api/sessions", {});
+  current = s.session_id; $("log").replaceChildren(el("div", "empty", "New investigation. Ask your question below."));
+  await refreshSessions();
+}
+$("new").addEventListener("click", newSession);
+
+async function openSession(id) {
+  current = id;
+  const s = await call(`/api/sessions/${encodeURIComponent(id)}`);
+  const log = $("log"); log.replaceChildren();
+  if (!s.transcript.length) log.append(el("div", "empty", "No messages yet."));
+  for (const t of s.transcript) t.role === "analyst" ? addQuestion(t.text) : addAnswer(t.text, t.warnings, t.correlation_id);
+  await refreshSessions();
+}
+
+function addQuestion(text) { const m = el("div", "msg analyst", text); $("log").append(m); m.scrollIntoView({block: "end"}); }
+
+function addAnswer(text, warnings, cid) {
+  const box = el("div", "msg answer");
+  const head = {}; for (const k of ["OUTCOME", "CAUSE", "FULFILABLE"]) { const m = text.match(new RegExp("^\\s*" + k + "\\s*:\\s*(\\S+)", "m")); if (m) head[k] = m[1]; }
+  if (Object.keys(head).length) {
+    const chips = el("div", "chips");
+    for (const [k, v] of Object.entries(head)) { const c = el("span", "chip"); c.append(el("b", null, k.toLowerCase() + " "), v); chips.append(c); }
+    box.append(chips);
+  }
+  box.append(el("pre", null, text.replace(/^\s*(OUTCOME|CAUSE|FULFILABLE)\s*:.*\n?/gm, "").trim()));
+  for (const w of warnings || []) box.append(el("div", "warn", w));
+  if (cid) {
+    const meta = el("div", "meta", cid); const b = el("button", null, "Inspect");
+    b.addEventListener("click", () => inspect(cid)); meta.append(b); box.append(meta);
+  }
+  $("log").append(box); box.scrollIntoView({block: "end"});
+}
+
+function addDraft(r) {
+  const p = r.pending_confirmation, a = p.args || {};
+  const box = el("div", "msg draft");
+  box.append(el("strong", null, "Escalation draft: nothing is saved until you confirm"));
+  const dl = el("dl");
+  for (const [k, v] of [["Order", a.order_id], ["Team", a.owner_team], ["Summary", a.summary],
+                        ["Check next", (a.check_next || []).join("; ")], ["Evidence", (a.evidence_ids || []).join(", ")]]) {
+    dl.append(el("dt", null, k), el("dd", null, v || "—"));
+  }
+  const yes = el("button", "primary", "Save escalation"), no = el("button", null, "Decline");
+  const decide = async approved => {
+    yes.disabled = no.disabled = true;
+    box.append(el("div", "meta", approved ? "Saving…" : "Declining…"));
+    try { handle(await call("/api/confirm", {session_id: current, confirmation_id: p.id, approved})); }
+    catch (e) { box.append(el("div", "warn", e.message)); }
+  };
+  yes.addEventListener("click", () => decide(true)); no.addEventListener("click", () => decide(false));
+  const row = el("div", "meta"); row.append(yes, no);
+  box.append(dl, row); $("log").append(box); box.scrollIntoView({block: "end"});
+}
+
+function handle(r) {
+  if (r.pending_confirmation) addDraft(r); else addAnswer(r.answer, r.warnings, r.correlation_id);
+  if (r.correlation_id) inspect(r.correlation_id);
+  refreshSessions();
+}
+
+$("ask").addEventListener("submit", async ev => {
+  ev.preventDefault();
+  const q = $("question").value.trim(); if (!q || !current) return;
+  $("question").value = ""; $("send").disabled = true;
+  const empty = $("log").querySelector(".empty"); if (empty) empty.remove();
+  addQuestion(q);
+  const wait = el("div", "msg meta", "Investigating… (tools and the Fulfilment Specialist; up to about a minute)");
+  $("log").append(wait);
+  try { handle(await call("/api/chat", {session_id: current, message: q})); }
+  catch (e) { $("log").append(el("div", "msg warn", e.message)); }
+  finally { wait.remove(); $("send").disabled = false; }
+});
+$("question").addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); $("ask").requestSubmit(); } });
+
+function meter(label, used, max) {
+  const row = el("div"); row.append(el("span", null, `${label}: ${used} / ${max}`));
+  const bar = el("div", "bar"), fill = el("i"); fill.style.width = Math.min(100, 100 * used / Math.max(max, 1)) + "%";
+  bar.append(fill); row.append(bar); return row;
+}
+
+async function inspect(cid) {
+  const box = $("inspector"); box.classList.add("open");
+  let t; try { t = await call(`/api/traces/${encodeURIComponent(cid)}`); }
+  catch (e) { box.replaceChildren(el("h2", null, "Trace inspector"), el("p", "warn", e.message)); return; }
+  const b = t.budgets || {};
+  box.replaceChildren(el("h2", null, "Trace inspector"));
+  box.append(el("div", null, `${t.termination} · ${t.latency_s} s · tokens ${t.tokens.in} in / ${t.tokens.out} out`));
+  box.append(meter("Model calls", t.model_calls, b.model_calls), meter("Tool calls", t.tool_calls, b.tool_calls),
+             meter("Failures", t.failures, b.failures));
+  const table = el("table"); const hr = el("tr"); for (const h of ["Tool", "Outcome", "Freshness"]) hr.append(el("th", null, h));
+  table.append(hr);
+  for (const x of t.tools) { const r = el("tr"); r.append(el("td", null, x.tool), el("td", null, x.outcome), el("td", null, x.freshness || "")); table.append(r); }
+  box.append(table);
+  box.append(el("div", null, `Evidence: ${t.evidence_ids.length} returned, ${t.cited_ids.length} cited`));
+  if (t.invalid_citations.length) box.append(el("div", "warn", "Unverified: " + t.invalid_citations.join(", ")));
+  for (const e of t.events) if (e.kind === "ANSWER_CHECKED" && e.fixes && e.fixes.length) box.append(el("div", "warn", "Corrected by code: " + e.fixes.join("; ")));
+  box.append(el("h2", null, "Timeline"));
+  box.append(el("div", "timeline", t.events.map(e => `+${e.t.toFixed(2)}s ${e.kind}${e.tool ? " " + e.tool : ""}${e.status ? " " + e.status : ""}${e.code ? " " + e.code : ""}`).join("\n")));
+  box.append(el("div", "meta", `${t.correlation_id} · build ${(t.build || {}).instruction_sha || ""}`));
+}
+
+runtimeStatus(); setInterval(runtimeStatus, 15000);
+let savedName = ""; try { savedName = sessionStorage.getItem("name") || ""; } catch (e) {}
+if (token) { call("/api/sessions").then(r => start(savedName, r.sessions)).catch(() => signOut()); }
+}
+</script>
+</body>
+</html>

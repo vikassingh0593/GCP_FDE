@@ -264,7 +264,9 @@ def runtime(monkeypatch, tmp_path):
 
     monkeypatch.setattr(query, "run_query", fake_query)
     monkeypatch.setattr(escalation, "_ensure_table", lambda: None)
-    rt = Runtime()
+    from google.adk.sessions import InMemorySessionService
+
+    rt = Runtime(session_service=InMemorySessionService())
     rt.writes = writes
     rt.use_script = lambda script: setattr(rt.app.root_agent, "model", ScriptedLlm(model="scripted", script=script))
     return rt

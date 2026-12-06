@@ -50,14 +50,14 @@ Capstone_Agentic_System/
 │   ├── order_exception_agent/   the ADK agent: instruction, answer format, callbacks
 │   ├── tools/                   orders, carrier / warehouse / change events, before-after, knowledge search, escalation
 │   └── retrieval/               hybrid search + RRF + rerank, register check, caches, embeddings
-│                                (also here: answer_guard, a2a_client, runtime, cli; step 7: sessions, identity)
+│                                (also here: answer_guard, a2a_client, runtime, sessions, identity, cli)
 │
 ├── fulfilment_specialist/       service 2: the A2A specialist (python -m fulfilment_specialist.server)
 │   ├── fulfilment_agent/        agent (lookups + verdict in code, 1 model call), Agent Card (one skill), reply
 │   └── tools/                   lookups: order line, inventory, reservations, stock elsewhere
 │
-├── web/                         (to write) FastAPI app: sign-in, sessions, chat, escalation confirm
-│   └── static/                  the browser page with the trace inspector
+├── web/                         FastAPI app: sign-in, sessions, chat, escalation confirm (python -m web.server)
+│   └── static/                  the browser page with the trace inspector (http://127.0.0.1:8080)
 │
 ├── evals/                       (to write) golden-set runner with a gate, retrieval experiments, scoring
 ├── tests/                       (copied) conftest + offline tests for config, data, documents and the loader
@@ -91,6 +91,18 @@ Every new shell: `source .venv/bin/activate && source lab.env`
 `check_gcp` also checks parts that don't exist yet: the `doc_chunks` table and the Document AI processor ID (both from `ingest_docs`), and the specialist's Agent Card. Those lines fail until you've built them. The credential, table, freshness, bucket and model lines are the permission check for now.
 
 `data/build_docs.py` only needs to run when a document source in `docs_source/` changes.
+
+## Run the whole system
+
+Two terminals, both started with `source .venv/bin/activate && source lab.env`. Reload the data first if it's older than a few hours (`python data/generate_data.py && python -m scripts.load_data`).
+
+| Terminal | Command | What |
+|---|---|---|
+| 1 | `python -m fulfilment_specialist.server` | the Fulfilment Specialist (A2A) on port 8001; card at `/.well-known/agent-card.json` |
+| 2 | `python -m web.server` | the web app on http://127.0.0.1:8080 (sign in, chat, escalation confirm, trace inspector) |
+| or 2 | `python -m orchestrator.cli -q "Investigate ORD-78421."` | the same agent in the terminal |
+
+Sessions are kept in `output/sessions.db`, so investigations survive a restart.
 
 ## Build order for the rest
 

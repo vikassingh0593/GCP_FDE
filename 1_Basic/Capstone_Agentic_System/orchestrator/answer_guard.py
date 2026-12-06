@@ -6,7 +6,8 @@ evidence doesn't support. A correction always moves toward the safer value, rewr
 line, and adds "CHECKED BY CODE: ..." saying what changed and why.
 
 Where it runs: the agent's after_model_callback (make_after_model_check). The corrected text is
-what ADK saves in the session, so a reopened session and the model's next turn both read it.
+what ADK saves in the session, so a reopened session and the model's next turn both read it. The
+saved text is also masked there (phones, emails), before it reaches the session database.
 
 Rules (each one is a test in tests/test_answer_guard_offline.py, plus one where the model was right):
   header
@@ -51,6 +52,8 @@ from __future__ import annotations
 
 import re
 from typing import Any
+
+from common.masking import mask_text
 
 OUTCOMES = {"cause_named", "check_next", "escalate", "not_found", "no_problem", "partial", "clarify", "answer",
             "retrieval_answer"}
@@ -276,10 +279,13 @@ def make_after_model_check(harness):
                     else harness.session_investigation(request.session_id))
         checked, _, fixes = check(text.strip(), trace.results, stopped=trace.stopped, previous_results=previous)
         trace.add_event(CHECKED_EVENT, fixes=fixes)
-        if not fixes:
+        # Masked here, before ADK saves the event: the session database and anything replayed from it
+        # never hold a phone number or an email (review: sensitive text reached the session DB).
+        final = mask_text(checked)
+        if not fixes and final == text.strip():
             return None
         kept = [p for p in parts if getattr(p, "thought", False)]
-        llm_response.content = types.Content(role=content.role or "model", parts=kept + [types.Part(text=checked)])
+        llm_response.content = types.Content(role=content.role or "model", parts=kept + [types.Part(text=final)])
         return llm_response
 
     return after_model

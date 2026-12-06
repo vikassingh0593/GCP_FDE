@@ -128,6 +128,12 @@ Open:
 - **A reopened session drops its warnings.** It replays answers with `warnings: []`, so an answer with unverified IDs loses its warning. A turn stopped by the deadline shows no reply after reload. Save the warnings with the answer.
 - **Payment status shows in plain text in eval output.** It appears through the answer text in the eval JSON and the session database (4 hits in run 8's JSON); logs and traces were clean. Mask the answer text where it's stored.
 
+Decided in this build (step 7):
+- **Warnings are saved with the answer**: after each turn the runtime appends a notes event (no content, `custom_metadata`) holding the correlation ID and the warnings; the transcript attaches it to that answer. A deadline answer is saved as an event too, so a reload shows it. Tested by reopening a session from a fresh process on the same SQLite file.
+- **Answer text is masked before it's saved**: the answer guard (the agent's `after_model_callback`) masks phones and emails in the text ADK stores. Raw payment status never reaches the model at all (`get_order` returns only `payment_hold`).
+- **Compaction stays off**: its summarizer calls the model past the harness, and investigations are a few turns whose evidence must stay word for word.
+- **The trace inspector is scoped too**: `/api/traces/{id}` answers only the analyst who made that request.
+
 ## Step 8. Evaluation
 
 **Run the final code end to end (review issue 3, High).** In the first build, the last two days of guard and instruction changes were proven only by offline tests; the last eval (run 8) predated them and failed its own gate; `APP_VERSION` stayed 1.2.0 across 8 instruction versions.
