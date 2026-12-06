@@ -108,3 +108,27 @@ Added after the gate above: `orchestrator/analytics/`, an ADK sub-agent the orch
 - `run_all`'s Ctrl+C stopped an eval started separately (its cleanup stopped every project process); it now stops only its own services.
 
 **Still open for analytics:** queries run under the developer's login; production needs a read-only service account limited to the views (skill check DB-03), as a second control beside the parser.
+
+## Self-correction, live (`python -m evals.sql_correction_live`)
+
+In every live run above the sub-agent's first SELECT was valid, so the correction loop was proven only offline. This check makes it fire live, the way it would in production: the sub-agent's instruction is out of date (its schema shows `status_reason_code` under an old name, `reason_code`, as if the view changed after the prompt was written; only the prompt in that process changes, nothing in BigQuery). The orchestrator is asked "How many orders have each reason code?" through the real Runtime; the right answer is computed by code with its own query.
+
+| Run | Checks | Result |
+|---|---|---|
+| with the column hint (3 runs) | question passed as-is; 1st query fails on `reason_code`; 2nd uses `status_reason_code`; rows = the right answer; cited; every code and count stated | **3 / 3 pass**, 2 run_sql calls each, 13-16 s |
+| `--without-hint` (3 runs) | same | **0 / 3**: 34-49 s, 6-8 run_sql calls, answer "unable to retrieve" (no wrong number) |
+
+**Found by it, fixed:**
+- BigQuery names an unknown column but never the ones that exist (`Unrecognized name: reason_code at [2:65]`, no "did you mean"). With a stale schema the model has nothing to fix the query with: without the hint, 0 of 3 recovered. `run_sql` now adds the real columns of the views the query used, read from the table metadata (no query, nothing billed): 3 of 3.
+- The orchestrator sometimes wrote its own SQL (over the base table `orders`, with a guessed column) and sent it as the sub-agent's request. A request that is SQL is now replaced in code by the analyst's message (`analytics_request`, before_tool).
+
+**Found by the ablation, then fixed** (both only showed without the hint):
+- Stuck, the sub-agent looked at the data with `SELECT * FROM v_orders LIMIT 1`. That query succeeded, so code wrote the sub-agent's reply from it (the reply-by-code took the first successful query as the answer) and the orchestrator got one sample row. Now a look (SELECT * with a LIMIT of at most 10 and no filter, grouping or aggregate) comes back marked as a look; code doesn't write the reply from it, and the model goes on to the real query.
+- The orchestrator called the sub-agent again, up to 4 times, and each call started with a fresh 3-attempt budget: 8 queries in one turn, up to 49 s, bounded only by the harness's repeat stop. The counter was `temp:` state, and ADK drops `temp:` keys from the events a nested run passes back to its caller. The count now lives in session state with the request's correlation ID: at most 3 failed queries per analyst message, across every call of the sub-agent (a successful query doesn't count). An offline test drives three sub-agent calls through ADK and fails with the old `temp:` key.
+
+| After both fixes | Result |
+|---|---|
+| with the column hint (3 runs) | **3 / 3**, 2 queries each (fail, fix), 13-17 s |
+| `--without-hint` (3 runs) | **3 / 3**, 3 queries each (fail, look, fix), 22-26 s; before the fixes 0 / 3 |
+
+After the hint and request fixes the 7 analytics cases were rerun (1 run each, run-20261206T1719): 7 of 7, p95 12.8 s. After the look and cap fixes, again (run-20261206T1734): 7 of 7, p95 12.1 s, one query per answer (a run during the notebook's execution measured 18-19 s: the orchestrator's first model call slowed under the shared load, same steps).

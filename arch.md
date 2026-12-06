@@ -199,7 +199,7 @@ Step names are platform-agnostic. The GCP service is in (brackets). The table un
   - S2 use a verified query if one exists, otherwise the model writes the SQL;
   - S3 code check (SELECT only, allowed objects);
   - S4 dry run with a cost cap;
-  - S5 bounded repair: the database's error goes back to the model to fix the query, with the attempts capped;
+  - S5 bounded repair: the database's error goes back to the model to fix the query, with the attempts capped; for an unknown name it also lists the real columns, from metadata;
   - S6 run read-only on authorized views, with row and byte caps.
 - **G Relationships (graph):**
   - G1 find ontology entry points by meaning, then expand them through relationships and rules (bounded);

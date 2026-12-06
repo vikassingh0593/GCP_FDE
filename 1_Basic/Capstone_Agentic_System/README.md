@@ -64,6 +64,7 @@ In the web app, **Inspect** under an answer shows how it was produced: tools, bu
 | `python -m pytest -q tests` | offline tests | no |
 | `scripts/full_code.ipynb` | every public function called once, input and output printed | yes, small |
 | `python -m evals.retrieval_eval --ablation` | the 10 retrieval questions through each search fix | yes, small |
+| `python -m evals.sql_correction_live` | the analytics sub-agent with an out-of-date schema: its first query fails, it must correct itself (3 runs; `--without-hint` for the ablation) | yes, small |
 | `python -m evals.run_evals` | every golden case, the injection cases and the analytics cases, 3 times each through the whole system, judged, with a gate (data under 30 minutes old, specialist running; `--allow-writes` adds C01) | yes, ~15 min |
 
 ## Clean up

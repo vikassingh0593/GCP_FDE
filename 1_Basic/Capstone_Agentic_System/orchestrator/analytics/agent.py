@@ -23,7 +23,7 @@ from google.adk.tools.agent_tool import AgentTool
 from google.genai import types
 
 from common import config
-from orchestrator.analytics.sql_tools import MAX_ATTEMPTS, MAX_ROWS, run_sql
+from orchestrator.analytics.sql_tools import MAX_FAILURES, MAX_ROWS, run_sql
 from orchestrator.analytics.views import schema_text
 
 NAME = "analytics_agent"
@@ -45,9 +45,10 @@ How to work
    delays, open for orders not yet finished, shipped, payment_hold. Count orders with COUNT(*) from
    v_orders (it already has one row per order). Group or order the result so it answers the question.
 2. Call run_sql with it.
-3. If run_sql returns an error, read the message (it says what was wrong: a name, a type, a rule),
-   fix the query and call run_sql again. At most {MAX_ATTEMPTS} attempts in total; if they all fail,
-   say the question couldn't be answered and why.
+3. If run_sql returns an error, read the message (it says what was wrong: a name, a type, a rule;
+   for an unknown name it also lists the columns that exist, and those win over the list above),
+   fix the query and call run_sql again. At most {MAX_FAILURES} failed queries per question; after
+   that, say the question couldn't be answered and why.
 4. Once run_sql succeeds, its rows, evidence ID and SQL go back to the orchestrator as they are (code
    writes that reply). If you answer in text instead (the question can't be answered, or asks for
    something not in the views), say why in one or two sentences; never state a number that isn't in
@@ -63,12 +64,15 @@ Rules
 def reply_from_result(contents: list) -> str | None:
     """The sub-agent's reply once run_sql has succeeded, written by code (no model call): the rows, the
     evidence ID, the freshness and the SQL, for the orchestrator to answer from. None while the last
-    result is an error, so the model can read it and fix the query (self-correction)."""
+    result is an error, so the model can read it and fix the query (self-correction), or a look at a
+    few rows (sql_tools.is_look), so it goes on to the query that answers."""
     import json
 
     last = next((p.function_response for c in reversed(contents or []) for p in reversed(c.parts or [])
                  if getattr(p, "function_response", None)), None)
     if last is None or last.name != "run_sql" or (last.response or {}).get("status") != "ok":
+        return None
+    if last.response["data"].get("look"):            # a look at the columns: the model writes the real query
         return None
     result = last.response
     data = result["data"]

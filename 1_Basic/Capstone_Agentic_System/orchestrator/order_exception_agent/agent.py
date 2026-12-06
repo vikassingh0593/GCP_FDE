@@ -336,6 +336,23 @@ def order_in_scope(tool, args, tool_context):
                                               "(OUTCOME clarify).")
 
 
+SQL_TEXT = re.compile(r"\bSELECT\b[\s\S]+\bFROM\b", re.IGNORECASE)
+
+
+def analytics_request(tool, args, tool_context):
+    """before_tool_callback: the analytics sub-agent gets a question, never SQL. Found live: asked about
+    reason codes, the orchestrator wrote its own SELECT over a base table with a guessed column and sent
+    that as the request. It doesn't know the views; the sub-agent does. A request that is SQL is replaced
+    by the analyst's message (a rewritten question, e.g. a follow-up with its context, is kept)."""
+    if getattr(tool, "name", "") != ANALYTICS_AGENT or not SQL_TEXT.search(str((args or {}).get("request") or "")):
+        return None
+    content = tool_context.user_content
+    message = " ".join(p.text for p in (content.parts if content else []) or [] if getattr(p, "text", None)).strip()
+    if message:
+        args["request"] = message                        # in place: ADK calls the tool with these args
+    return None
+
+
 def after_tool(tool, args, tool_context, tool_response):
     """after_tool_callback: remember the current order; a declined escalation reads as "declined"."""
     name = getattr(tool, "name", "")
@@ -368,7 +385,7 @@ def build_root_agent(harness: HarnessPlugin, card_url: str | None = None, timeou
                compare_before_after_change, search_knowledge, escalation.make_escalate_tool(),
                make_analytics_tool()],
         after_model_callback=answer_guard.make_after_model_check(harness),
-        before_tool_callback=order_in_scope,
+        before_tool_callback=[order_in_scope, analytics_request],
         after_tool_callback=after_tool,
         generate_content_config=types.GenerateContentConfig(
             temperature=config.MODEL_TEMPERATURE,

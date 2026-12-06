@@ -60,9 +60,9 @@ Vector RAG is the wrong tool for numbers across many rows.
 - **Fix:** add a semantic layer and verified queries. The model fills in parameters only.
 
 ### DB-07 · Medium · Repair is bounded
-- **Look for:** a fixed number of repair tries, feeding back the real error.
-- **Why:** unbounded repair is a cost loop.
-- **Fix:** cap it, then report that the question couldn't be answered.
+- **Look for:** a fixed number of repair tries per user message, feeding back the real error, counted across every call of the SQL agent.
+- **Why:** unbounded repair is a cost loop. A counter in ADK `temp:` state resets on each call of a sub-agent run through `AgentTool` (temp keys are dropped from the events the nested run passes back), so a caller that retries the sub-agent gets a fresh budget each time (measured: 8 queries in one turn).
+- **Fix:** cap it, then report that the question couldn't be answered. Keep the count where it survives the nested run (session state keyed by the request's correlation ID), and test the cap through a real nested run.
 
 ### DB-08 · High · Results reach the user unchanged
 - **Look for:** rows and SQL shown as returned.
@@ -93,6 +93,16 @@ Vector RAG is the wrong tool for numbers across many rows.
 - **Look for:** an owner, reviewed changes, and semantic rules written as relationships.
 - **Why:** expansion fixes incomplete retrieval, not a wrong ontology.
 - **Fix:** version it like code.
+
+### DB-14 · High · A repair try has what it needs to succeed
+- **Look for:** an error fed back for an unknown column that also lists the columns that exist, read from table metadata. A live test that forces a first-query failure (a stale schema in the prompt) and checks the fixed query's rows against an answer computed by code.
+- **Why:** BigQuery names the unknown column but not the right one. When the prompt's schema is out of date, the model can't fix the query from that message: it retries the same name or explores with `SELECT * … LIMIT 1`, and a reply written from the first successful query then returns the probe. In normal runs the first query is usually valid, so the loop is never exercised live.
+- **Fix:** on "Unrecognized name", append the real columns of the tables the query used (free metadata call). Mark a look at a few rows (`SELECT *` with a small LIMIT and no filter or aggregate) so code never writes the answer from it. Force the failure in a live test and keep its ablation (with and without the hint) in the evaluation notes.
+
+### DB-15 · Medium · The SQL agent receives a question, not SQL
+- **Look for:** what the caller passes as the SQL agent's request.
+- **Why:** a caller that doesn't know the schema writes its own SQL over base tables with guessed columns and sends that; the SQL agent then starts from a wrong query, and a test can't tell which agent caused a failure.
+- **Fix:** replace a request that is SQL with the user's message in code (a before-tool callback); keep a rewritten question, since a follow-up needs its context.
 
 ## Local → production
 

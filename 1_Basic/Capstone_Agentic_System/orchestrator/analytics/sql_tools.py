@@ -10,8 +10,20 @@
 
 Self-correction: a failure at step 1, 2 or 3 comes back as an error result whose message says what
 was wrong (BigQuery's own message, without project paths or job IDs): the sub-agent reads it, fixes
-the query and calls run_sql again. At most MAX_ATTEMPTS per question; after that it must stop and
-say the question couldn't be answered. The harness counts every attempt like any tool call.
+the query and calls run_sql again. BigQuery names an unknown column but never says which ones exist,
+so for "Unrecognized name" the message also lists the real columns of the views the query used, read
+from BigQuery's table metadata (free, and true even when the instruction's schema is out of date).
+
+At most MAX_FAILURES failed queries per analyst message, however many times the orchestrator calls the
+sub-agent: the count is kept in session state with the request's correlation ID (temp: state can't do
+it: ADK drops temp: keys from the events a nested run passes back, so each call started again at 0;
+found live, 8 queries in one turn). After that run_sql refuses, and the sub-agent says the question
+couldn't be answered.
+
+A look at the data is not an answer: SELECT * with a LIMIT and no filter, grouping or aggregate (what a
+stuck model runs to see the columns) comes back marked as a look, so code doesn't write the sub-agent's
+reply from it; the model goes on to write the query that answers. Found live: such a probe became the
+reply, and the orchestrator got one sample row as the result. The harness counts every attempt like any tool call.
 """
 
 from __future__ import annotations
@@ -28,8 +40,9 @@ from orchestrator.analytics.views import VIEWS
 SOURCE = "bigquery:analytics"
 MAX_ROWS = 200
 MAX_BYTES = 100 * 1024 * 1024          # 100 MB scanned at most
-MAX_ATTEMPTS = 3                       # per question; the sub-agent stops after that
-ATTEMPTS_KEY = "temp:sql_attempts"     # temp: state lives for one request only
+MAX_FAILURES = 3                       # failed queries per analyst message; then run_sql refuses
+FAILURES_KEY = "analytics_sql_failures"  # {"request": correlation ID, "count": n}; see the docstring
+LOOK_ROWS = 10                         # SELECT * ... LIMIT <= this, nothing else: a look, not an answer
 
 
 def validate(sql: str) -> tuple[str | None, str | None]:
@@ -63,6 +76,38 @@ def validate(sql: str) -> tuple[str | None, str | None]:
     return sql, None
 
 
+def is_look(sql: str) -> bool:
+    """SELECT * FROM one view with a small LIMIT and no WHERE, GROUP BY or aggregate: a look at a few
+    rows to see the columns, not a query that answers a question."""
+    import sqlglot
+    from sqlglot import exp
+
+    statement = sqlglot.parse_one(sql, read="bigquery")
+    if not isinstance(statement, exp.Select) or not statement.is_star or statement.args.get("with"):
+        return False
+    limit = statement.args.get("limit")
+    size = limit.expression if limit is not None else None
+    return (isinstance(size, exp.Literal) and size.is_int and int(size.this) <= LOOK_ROWS
+            and not statement.args.get("where") and not statement.args.get("group")
+            and not statement.find(exp.AggFunc))
+
+
+def request_id(tool_context) -> str:
+    """The analyst message this call belongs to: the trusted context's correlation ID, the same in the
+    orchestrator and in every nested run of the sub-agent (they share the run config)."""
+    from common.harness.context import from_metadata
+
+    run_config = getattr(tool_context, "run_config", None)
+    context = from_metadata(getattr(run_config, "custom_metadata", None))
+    return context.correlation_id if context else "no-request"
+
+
+def failures_so_far(tool_context) -> tuple[str, int]:
+    request = request_id(tool_context)
+    saved = tool_context.state.get(FAILURES_KEY) or {}
+    return request, int(saved.get("count") or 0) if saved.get("request") == request else 0
+
+
 def clean_error(exc: Exception) -> str:
     """BigQuery's message, which the model needs to fix the query, without project paths or job IDs."""
     message = getattr(exc, "message", None) or str(exc)
@@ -71,6 +116,23 @@ def clean_error(exc: Exception) -> str:
     message = re.sub(r"https?://\S+", "", message)
     message = re.sub(r"^\s*(\d{3}\s+)?(GET|POST)\s*:?\s*", "", message)          # "400 POST <url>: ..."
     return " ".join(message.split())[:300]
+
+
+def column_hint(client, sql: str) -> str:
+    """The columns that really exist in the views the query uses, from BigQuery's table metadata (no
+    query, nothing billed). "" when they can't be read: the error message alone still goes back."""
+    import sqlglot
+    from google.api_core import exceptions as api
+    from sqlglot import exp
+
+    used = sorted({t.name for t in sqlglot.parse_one(sql, read="bigquery").find_all(exp.Table) if t.name in VIEWS})
+    found = []
+    for name in used:
+        try:
+            found.append(f"{name}: {', '.join(field.name for field in client.get_table(config.table_id(name)).schema)}")
+        except api.GoogleAPICallError:
+            continue
+    return f" Columns that exist: {'; '.join(found)}." if found else ""
 
 
 def _plain(value):
@@ -96,16 +158,19 @@ def run_sql(sql: str, tool_context) -> dict:
 
     from common.clients import bigquery_client
 
-    attempts = int(tool_context.state.get(ATTEMPTS_KEY) or 0) + 1
-    tool_context.state[ATTEMPTS_KEY] = attempts
-    if attempts > MAX_ATTEMPTS:
-        return results.error(SOURCE, "policy", f"{MAX_ATTEMPTS} attempts used: stop, and say the question couldn't "
-                                               "be answered with a working query.")
-    fix = f" Fix the query and call run_sql again (attempt {attempts} of {MAX_ATTEMPTS})."
+    request, failed = failures_so_far(tool_context)
+    if failed >= MAX_FAILURES:
+        return results.error(SOURCE, "policy", f"{MAX_FAILURES} queries failed for this question: stop, and say "
+                                               "it couldn't be answered with a working query.")
+
+    def failure(error_type: str, message: str) -> dict:
+        tool_context.state[FAILURES_KEY] = {"request": request, "count": failed + 1}
+        return results.error(SOURCE, error_type, f"{message} Fix the query and call run_sql again (failed "
+                                                 f"attempt {failed + 1} of {MAX_FAILURES}).")
 
     sql, problem = validate(sql)
     if problem:
-        return results.error(SOURCE, "invalid_argument", f"Query refused: {problem}.{fix}")
+        return failure("invalid_argument", f"Query refused: {problem}.")
     wrapped = f"SELECT * FROM (\n{sql}\n) LIMIT {MAX_ROWS + 1}"
     dataset = bigquery.DatasetReference(config.PROJECT_ID, config.BQ_DATASET)
     client = bigquery_client()
@@ -114,18 +179,20 @@ def run_sql(sql: str, tool_context) -> dict:
         dry = client.query(wrapped, job_config=bigquery.QueryJobConfig(
             dry_run=True, use_query_cache=False, default_dataset=dataset))
     except api.GoogleAPICallError as exc:
-        return results.error(SOURCE, "invalid_argument", f"BigQuery rejected the query: {clean_error(exc)}.{fix}")
+        message = clean_error(exc)
+        hint = column_hint(client, sql) if "Unrecognized name" in message else ""
+        return failure("invalid_argument", f"BigQuery rejected the query: {message}.{hint}")
     if (dry.total_bytes_processed or 0) > MAX_BYTES:
-        return results.error(SOURCE, "invalid_argument", f"the query would scan {dry.total_bytes_processed:,} bytes "
-                                                         f"(limit {MAX_BYTES:,}): filter or aggregate more.{fix}")
+        return failure("invalid_argument", f"the query would scan {dry.total_bytes_processed:,} bytes "
+                                           f"(limit {MAX_BYTES:,}): filter or aggregate more.")
     try:
         rows = [dict(row) for row in client.query(wrapped, job_config=bigquery.QueryJobConfig(
             use_query_cache=False, default_dataset=dataset, maximum_bytes_billed=MAX_BYTES)).result(
             timeout=bq.QUERY_TIMEOUT_SECONDS)]
     except (api.DeadlineExceeded, TimeoutError):
-        return results.error(SOURCE, "timeout", f"the query took longer than {bq.QUERY_TIMEOUT_SECONDS} s: simplify it.{fix}")
+        return failure("timeout", f"the query took longer than {bq.QUERY_TIMEOUT_SECONDS} s: simplify it.")
     except api.GoogleAPICallError as exc:
-        return results.error(SOURCE, "invalid_argument", f"BigQuery failed running the query: {clean_error(exc)}.{fix}")
+        return failure("invalid_argument", f"BigQuery failed running the query: {clean_error(exc)}.")
 
     truncated = len(rows) > MAX_ROWS
     rows = [{k: _plain(v) for k, v in row.items()} for row in rows[:MAX_ROWS]]
@@ -137,5 +204,7 @@ def run_sql(sql: str, tool_context) -> dict:
     return results.ok("SQL", key, SOURCE, {
         "sql": sql, "columns": list(rows[0]) if rows else [], "rows": mask(rows), "row_count": len(rows),
         "truncated": truncated, "bytes_scanned": dry.total_bytes_processed,
-        "note": f"Only the first {MAX_ROWS} rows." if truncated else "All rows."},
+        "look": is_look(sql),
+        "note": ("A look at a few rows, not an answer: now write the query that answers the question."
+                 if is_look(sql) else f"Only the first {MAX_ROWS} rows." if truncated else "All rows.")},
         feed="orders", source_time=loaded)
