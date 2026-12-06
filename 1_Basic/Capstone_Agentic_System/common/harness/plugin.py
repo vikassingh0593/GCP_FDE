@@ -86,6 +86,10 @@ class HarnessPlugin(BasePlugin):
         self.track_session_evidence = track_session_evidence
         self.active: dict[str, InvocationTrace] = {}                   # invocation_id -> run in progress
         self.finished: "OrderedDict[str, dict]" = OrderedDict()        # correlation_id -> its trace row
+        # For the answer guard: each finished run's tool results, and per session the last run that
+        # looked an order up (a follow-up's cause must be proven there). In memory, bounded.
+        self.finished_results: "OrderedDict[str, list]" = OrderedDict()
+        self.last_investigation: "OrderedDict[str, str]" = OrderedDict()   # session_id -> correlation_id
         self._keep = keep_finished
 
     # --------------------------------------------------------------------------- helpers
@@ -96,6 +100,14 @@ class HarnessPlugin(BasePlugin):
     def finished_trace(self, correlation_id: str) -> dict | None:
         """The trace row of a finished run, for the CLI report, the web inspector and the evals."""
         return self.finished.get(correlation_id)
+
+    def results_of(self, correlation_id: str | None) -> list[dict]:
+        """The tool results of a finished run (empty if unknown or already dropped)."""
+        return list(self.finished_results.get(correlation_id or "", []))
+
+    def session_investigation(self, session_id: str | None) -> list[dict]:
+        """The tool results of this session's last run that looked an order up."""
+        return self.results_of(self.last_investigation.get(session_id or ""))
 
     def _stop_message(self, trace: InvocationTrace) -> str:
         return (f"{STOP_PREFIX} ({trace.termination_reason}): the investigation stopped before finishing. "
@@ -167,8 +179,12 @@ class HarnessPlugin(BasePlugin):
         row = {**trace.to_row(), "build": self.build}
         write_trace(self.service, row)
         self.finished[trace.request.correlation_id] = row
-        while len(self.finished) > self._keep:
-            self.finished.popitem(last=False)
+        self.finished_results[trace.request.correlation_id] = list(trace.results)
+        if trace.request.session_id and any(r["tool"] == "get_order" for r in trace.results):
+            self.last_investigation[trace.request.session_id] = trace.request.correlation_id
+        for kept in (self.finished, self.finished_results, self.last_investigation):
+            while len(kept) > self._keep:
+                kept.popitem(last=False)
         log_event(self.service, "run_end", correlation_id=trace.request.correlation_id,
                   level="INFO" if row["termination"] == "NORMAL" else "WARNING",
                   termination=row["termination"], latency_s=row["latency_s"], model_calls=trace.model_calls,
@@ -286,6 +302,7 @@ class HarnessPlugin(BasePlugin):
             tool_context.state[SEEN_KEY] = seen[-MAX_SEEN:]
         trace.tools.append({"tool": name, "args": tool_args, "outcome": status, "evidence_ids": new_ids,
                             "freshness": result.get("freshness")})
+        trace.results.append({"tool": name, "args": dict(tool_args or {}), "result": result})
         trace.add_event("TOOL_COMPLETED", tool=name, status=status, error_type=result.get("error_type"))
         if status == "error":
             trace.record_failure(name, result.get("error_type") or "unknown")

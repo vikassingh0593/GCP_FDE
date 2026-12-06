@@ -50,6 +50,9 @@ class InvocationTrace:
     cited_ids: list[str] = field(default_factory=list)              # the IDs the answer cited
     invalid_citations: list[str] = field(default_factory=list)      # cited but never returned
     events: list[dict[str, Any]] = field(default_factory=list)      # the step-by-step timeline
+    # The full tool results, for the answer guard. In memory only: to_row() leaves them out, so the
+    # trace file stays small and holds no tool data beyond status, freshness and evidence IDs.
+    results: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def elapsed_seconds(self) -> float:

@@ -45,11 +45,11 @@ Capstone_Agentic_System/
 │   ├── check_gcp.py             (copied) read-only preflight: credentials, tables, freshness, bucket, models, specialist
 │   └── ingest_docs.py           (to write) register → bucket → Document AI Layout Parser → section chunks → embeddings → doc_chunks
 │
-├── orchestrator/                (to write) service 1: the Order Exception Orchestrator
+├── orchestrator/                service 1: the Order Exception Orchestrator (stock check: step 6)
 │   ├── order_exception_agent/   the ADK agent: instruction, answer format, callbacks
 │   ├── tools/                   orders, carrier / warehouse / change events, before-after, knowledge search, escalation
 │   └── retrieval/               hybrid search + RRF + rerank, register check, caches, embeddings
-│                                (also here: a2a_client, answer guard, runtime, sessions, identity, cli)
+│                                (also here: answer_guard, runtime, cli; step 6-7: a2a_client, sessions, identity)
 │
 ├── fulfilment_specialist/       (to write) service 2: the A2A specialist
 │   ├── fulfilment_agent/        agent, Agent Card (one skill), reply decided by code
