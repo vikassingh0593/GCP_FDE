@@ -23,7 +23,8 @@ Rules (each one is a test in tests/test_answer_guard_offline.py, plus one where 
     - recent_change          compare_before_after_change -> consistent_with_change, fresh (review:
                              a stale comparison was accepted)
     - payment_hold           get_order -> payment_hold true
-    - inventory_shortage / allocation_reserved   the fulfilment verdict (step 6); until then -> none
+    - inventory_shortage / allocation_reserved   a fresh fulfilment verdict no, reason true_shortage /
+                             reserved_stock
     - unproven cause -> none, and cause_named -> check_next
   OUTCOME
     - check_next             CAUSE none
@@ -32,12 +33,12 @@ Rules (each one is a test in tests/test_answer_guard_offline.py, plus one where 
     - no_problem             the order was looked up and isn't overdue
     - answer (follow-up)     its cause must be proven in this run or the previous turn's trace
                              (review: "answer" + recent_change with nothing looked up was accepted)
-  FULFILABLE (step 6)
+  FULFILABLE
     - every stock claim must agree with the latest fresh fulfilment verdict, taken from the SAME call
       as its freshness (review: verdict from one call, "fresh" from another)
     - with a "yes" verdict: not_now needs an open disruption at the order's warehouse, and
       no_under_current_rule needs reason code ALLOC-E107 (review: not_now over a fresh yes)
-    - until step 6: unknown, or not_applicable for a shipped order
+    - a shipped order: not_applicable
 
 The facts come from the harness: InvocationTrace.results holds this run's full tool results (in
 memory only), and HarnessPlugin keeps the last investigation per session for follow-ups.
@@ -116,7 +117,7 @@ def facts(results: list[dict]) -> dict[str, Any]:
                 if r["tool"] == "compare_before_after_change" and r["result"].get("status") == "ok"
                 and _fresh(r) and r["result"]["data"].get("warehouse_id") == warehouse]
 
-    # Fulfilment (step 6): the verdict and its freshness from the SAME call, the latest one.
+    # Fulfilment (check_fulfilment over A2A): the verdict and its freshness from the SAME call, the latest one.
     fulfil_r = _latest(results, "check_fulfilment", status=None)
     fulfil_ok = bool(fulfil_r) and fulfil_r["result"].get("status") == "ok"
     verdict = fulfil_r["result"]["data"] if fulfil_ok and _fresh(fulfil_r) else {}

@@ -28,6 +28,7 @@ Capstone_Agentic_System/
 ├── common/                      shared by both services
 │   ├── config.py                (copied) reads lab.env once, validates it; required values have no default
 │   ├── utils.py                 (copied) log(), fail(), parse_utc()
+│   ├── bq.py                    run_query + failures as results, shared by both services
 │   └── harness/                 plugin on the Runner: context, budgets (policy), trace, masked logs
 │
 ├── data/                        (copied) all sample data; nothing here is written by the agents
@@ -45,15 +46,15 @@ Capstone_Agentic_System/
 │   ├── check_gcp.py             (copied) read-only preflight: credentials, tables, freshness, bucket, models, specialist
 │   └── ingest_docs.py           (to write) register → bucket → Document AI Layout Parser → section chunks → embeddings → doc_chunks
 │
-├── orchestrator/                service 1: the Order Exception Orchestrator (stock check: step 6)
+├── orchestrator/                service 1: the Order Exception Orchestrator
 │   ├── order_exception_agent/   the ADK agent: instruction, answer format, callbacks
 │   ├── tools/                   orders, carrier / warehouse / change events, before-after, knowledge search, escalation
 │   └── retrieval/               hybrid search + RRF + rerank, register check, caches, embeddings
-│                                (also here: answer_guard, runtime, cli; step 6-7: a2a_client, sessions, identity)
+│                                (also here: answer_guard, a2a_client, runtime, cli; step 7: sessions, identity)
 │
-├── fulfilment_specialist/       (to write) service 2: the A2A specialist
-│   ├── fulfilment_agent/        agent, Agent Card (one skill), reply decided by code
-│   └── tools/                   order line, inventory, reservations, stock elsewhere
+├── fulfilment_specialist/       service 2: the A2A specialist (python -m fulfilment_specialist.server)
+│   ├── fulfilment_agent/        agent (lookups + verdict in code, 1 model call), Agent Card (one skill), reply
+│   └── tools/                   lookups: order line, inventory, reservations, stock elsewhere
 │
 ├── web/                         (to write) FastAPI app: sign-in, sessions, chat, escalation confirm
 │   └── static/                  the browser page with the trace inspector

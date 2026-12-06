@@ -110,6 +110,13 @@ Open:
 - **Imports a private ADK module.** `card.py` imports the private `google.adk.a2a._compat`. Safe only while the lock file is honoured; prefer the public API, or keep a test that serves the card.
 - **Specialist sessions are never deleted.**
 
+Decided in this build (step 6):
+- **Lookups and the verdict in code, one model call for the wording.** The model owned no decision code couldn't make, so the specialist is a custom ADK agent: it runs the 4 lookups in code (reservations and stock elsewhere only on a shortfall, in parallel), `build_reply` sets every field, and one Gemini call writes the two-sentence explanation (a facts-only sentence if that call fails). Measured live: 1 model call, 4 lookups, 5–9 s per check (first build: 4–7 calls, p50 9.6 s).
+- **The Agent Card uses the public a2a-sdk types** (`a2a.types.AgentCard`), not ADK's private `_compat`; `tests/test_fulfilment_offline.py` serves it and does a real round-trip.
+- **The orchestrator calls it with the public a2a-sdk client** (one tool, `check_fulfilment`), sending the trusted context as A2A metadata: the specialist's trace row carries the same correlation ID, and a request without it is refused.
+- **`run_query` moved to `common/bq.py`**, so the specialist doesn't import from `orchestrator/`.
+- Still open: specialist sessions are kept in memory and never deleted (one per check).
+
 ## Step 7. Sessions, identity, web
 
 Already right in the first build, keep:
