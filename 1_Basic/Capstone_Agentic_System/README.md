@@ -28,7 +28,7 @@ Capstone_Agentic_System/
 ├── common/                      shared by both services
 │   ├── config.py                (copied) reads lab.env once, validates it; required values have no default
 │   ├── utils.py                 (copied) log(), fail(), parse_utc()
-│   └── harness/                 (to write) plugin on the Runner: context, budgets, policy, trace, logs, report
+│   └── harness/                 plugin on the Runner: context, budgets (policy), trace, masked logs
 │
 ├── data/                        (copied) all sample data; nothing here is written by the agents
 │   ├── generate_data.py         the 5 operational tables, times relative to now (T); same rows every run
