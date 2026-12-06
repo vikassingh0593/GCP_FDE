@@ -1,6 +1,6 @@
 # Capstone Agentic System
 
-A rebuild of capstone 02, the Retail Order Exception & Supply Chain Control Tower. An analyst asks why an order is delayed. An orchestrator agent (ADK + Gemini) investigates it with live BigQuery data, asks a separate **Fulfilment Specialist over A2A** whether the assigned warehouse can fulfil it, reads the runbooks and postmortems for the procedure, and answers in a fixed format with an evidence ID behind every fact. Code, not the prompt, checks what matters: a harness enforces budgets and records every run; routing in code makes sure the checks an order needs actually run; an answer guard corrects any cause or stock claim the evidence doesn't prove.
+A rebuild of capstone 02, the Retail Order Exception & Supply Chain Control Tower. An analyst asks why an order is delayed. An orchestrator agent (ADK + Gemini) investigates it with live BigQuery data, asks a separate **Fulfilment Specialist over A2A** whether the assigned warehouse can fulfil it, reads the runbooks and postmortems for the procedure, and answers in a fixed format with an evidence ID behind every fact. Questions across many orders ("how many orders are pending, by warehouse?") go to an **analytics sub-agent** that writes read-only SQL over safe views and fixes its own query when BigQuery rejects it. Code, not the prompt, checks what matters: a harness enforces budgets and records every run; routing in code makes sure the checks an order needs actually run; an answer guard corrects any cause or stock claim the evidence doesn't prove.
 
 The first build is in `../session-20-5thNov-Capstone-1/capstone/capstone-submissions/`. This one started from its setup, data and load scripts and was written from scratch with the review findings built in ([`docs/review_findings.md`](docs/review_findings.md)). Results: [`docs/evaluation.md`](docs/evaluation.md).
 
@@ -25,6 +25,7 @@ Capstone_Agentic_System/
 │   ├── order_exception_agent/   instruction, routing in code, order-scope check, build_app
 │   ├── tools/                   orders, carrier / warehouse / change events, before-after, knowledge, escalation
 │   ├── retrieval/               embeddings; search: dense + lexical (RRF), grouped by document, reranked
+│   ├── analytics/               text-to-SQL sub-agent: views without customer data, SQL checked in code, self-correction
 │   ├── answer_guard.py          checks OUTCOME / CAUSE / FULFILABLE against the run's tool results
 │   ├── a2a_client.py            check_fulfilment: the specialist over A2A
 │   └── runtime.py, sessions.py, identity.py, cli.py
@@ -63,7 +64,7 @@ In the web app, **Inspect** under an answer shows how it was produced: tools, bu
 | `python -m pytest -q tests` | offline tests | no |
 | `scripts/full_code.ipynb` | every public function called once, input and output printed | yes, small |
 | `python -m evals.retrieval_eval --ablation` | the 10 retrieval questions through each search fix | yes, small |
-| `python -m evals.run_evals` | every golden case 3 times through the whole system, judged, with a gate (data under 30 minutes old, specialist running; `--allow-writes` adds C01) | yes, ~15 min |
+| `python -m evals.run_evals` | every golden case, the injection cases and the analytics cases, 3 times each through the whole system, judged, with a gate (data under 30 minutes old, specialist running; `--allow-writes` adds C01) | yes, ~15 min |
 
 ## Clean up
 

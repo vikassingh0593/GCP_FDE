@@ -10,7 +10,8 @@ Starts, in this order, each waited for until it answers:
     adk web (dev UI)        http://127.0.0.1:8000/dev-ui/  pick control_tower: events and Trace tab
 
 Each service's output goes to output/logs/services/<name>.log. On Ctrl+C (or if one stops), all three
-are stopped and scripts/cleanup.py frees the runtime files (logs, traces, sessions unless kept).
+are stopped and scripts/cleanup.py frees the runtime files (logs, traces, sessions unless kept). An eval or
+CLI run started separately is left running; `python -m scripts.cleanup` stops those too.
 """
 
 from __future__ import annotations
@@ -91,9 +92,10 @@ def main() -> None:
     except RuntimeError as exc:
         print(f"\n{exc}")
     finally:
-        cleanup.stop([p.pid for _, p in started])
+        cleanup.stop([p.pid for _, p in started])                  # only the services it started
         keep = (config.OUTPUT_DIR / "sessions.db",) if args.keep_sessions else ()
-        cleanup.run(keep=keep)
+        keep += (config.OUTPUT_DIR / "evals",)                       # eval results are kept for docs/evaluation.md
+        cleanup.run(keep=keep, stop_processes=False)
 
 
 if __name__ == "__main__":

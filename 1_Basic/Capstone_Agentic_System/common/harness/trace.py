@@ -53,6 +53,9 @@ class InvocationTrace:
     # The full tool results, for the answer guard. In memory only: to_row() leaves them out, so the
     # trace file stays small and holds no tool data beyond status, freshness and evidence IDs.
     results: list[dict[str, Any]] = field(default_factory=list)
+    # A sub-agent's run (ADK AgentTool) inside another run: the caller's invocation ID, so the evidence
+    # the sub-agent's tools return also counts as returned in the caller's run.
+    parent_invocation_id: str | None = None
 
     @property
     def elapsed_seconds(self) -> float:
@@ -123,6 +126,7 @@ class InvocationTrace:
             "correlation_id": self.request.correlation_id,
             "parent_correlation_id": self.request.parent_correlation_id,
             "invocation_id": self.invocation_id,
+            "parent_invocation_id": self.parent_invocation_id,
             "session_id": self.request.session_id,
             "user": self.request.user,
             "environment": self.request.environment,

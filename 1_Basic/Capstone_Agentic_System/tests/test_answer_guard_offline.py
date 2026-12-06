@@ -306,11 +306,14 @@ def test_the_routing_plugin_runs_checks_without_a_model_call_and_stops_when_tool
     plugin = RoutingPlugin(harness)
     trace = InvocationTrace("t", "inv-1", RequestContext.create("u"), ExecutionPolicy.from_config())
     harness.active["inv-1"] = trace
-    ctx = SimpleNamespace(invocation_id="inv-1", state={})
+    ctx = SimpleNamespace(invocation_id="inv-1", state={}, agent_name="order_exception_orchestrator")
     req = request(types.Content(role="user", parts=[types.Part(text="Investigate ORD-78421 again")]))
     response = asyncio.run(plugin.before_model_callback(callback_context=ctx, llm_request=req))
     call = response.content.parts[0].function_call
     assert (call.name, dict(call.args)) == ("get_order", {"order_id": "ORD-78421"})
+
+    sub_agent = SimpleNamespace(invocation_id="inv-1", state={}, agent_name="analytics_agent")
+    assert asyncio.run(plugin.before_model_callback(callback_context=sub_agent, llm_request=req)) is None
 
     trace.stop("TOOL_BUDGET_EXCEEDED", "x")
     assert asyncio.run(plugin.before_model_callback(callback_context=ctx, llm_request=req)) is None
@@ -435,3 +438,12 @@ def test_partial_needs_a_failed_tool_or_a_stop():                           # I0
     assert h["outcome"] == "check_next"
     _, h, _ = guard.check(answer("partial", "none", "unknown"), [order(), fulfil(None, status="error")], stopped=False)
     assert h["outcome"] == "partial"                                       # a tool failed: partial stands
+
+
+def test_the_first_look_at_an_order_is_an_investigation_not_a_follow_up():      # D03
+    healthy = order("ORD-78402", status="SHIPPED", status_reason_code=None, overdue_hours=0)
+    _, h, _ = guard.check(answer("answer", "none", "not_applicable"), [healthy], stopped=False, previous_results=[])
+    assert h["outcome"] == "no_problem"
+    _, h, _ = guard.check(answer("answer", "none", "not_applicable"), [healthy], stopped=False,
+                          previous_results=[order("ORD-78402", status="SHIPPED")])
+    assert h["outcome"] == "answer"                                    # a real follow-up stays one

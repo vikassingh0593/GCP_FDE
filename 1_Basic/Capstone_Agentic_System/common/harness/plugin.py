@@ -146,7 +146,8 @@ class HarnessPlugin(BasePlugin):
                                "correlation ID) is missing. Nothing was looked up.")
 
         trace = InvocationTrace(service=self.service, invocation_id=invocation_context.invocation_id,
-                                request=request, policy=self.policy)
+                                request=request, policy=self.policy,
+                                parent_invocation_id=getattr(invocation_context, "_parent_invocation_id", None))
         trace.add_event("REQUEST_ACCEPTED", user=request.user, parent=request.parent_correlation_id)
         self.active[invocation_context.invocation_id] = trace
         log_event(self.service, "run_start", correlation_id=request.correlation_id, user=request.user,
@@ -287,7 +288,13 @@ class HarnessPlugin(BasePlugin):
     async def after_tool_callback(self, *, tool, tool_args, tool_context, result):
         name = _tool_name(tool)
         trace = self.trace_for(tool_context.invocation_id)
-        if trace is None or not isinstance(result, dict):
+        if trace is None:
+            return None
+        if isinstance(result, str):
+            # A sub-agent (AgentTool) returns its reply as text: record it like any tool (found in the eval:
+            # skipped, the call was counted but missing from the trace's tool list).
+            result = {"status": "ok", "result": result}
+        if not isinstance(result, dict):
             return None
         if result.get(BLOCKED):                                      # recorded in before_tool already
             return {k: v for k, v in result.items() if k != BLOCKED}
@@ -295,7 +302,14 @@ class HarnessPlugin(BasePlugin):
         # No status but an "error" key: ADK's own reply (e.g. a confirmation not given or declined).
         status = result.get("status") or ("not_run" if "error" in result else "other")
         new_ids = results.collect_evidence_ids(result)
+        if isinstance(result.get("result"), str):
+            # A sub-agent's reply (AgentTool) is text: keep only the IDs its own tools really returned,
+            # which its run has already added to this run's evidence (below).
+            new_ids += [i for i in cited_evidence_ids(result["result"]) if i in trace.evidence_ids and i not in new_ids]
         trace.evidence_ids.extend(i for i in new_ids if i not in trace.evidence_ids)
+        parent = self.trace_for(trace.parent_invocation_id) if trace.parent_invocation_id else None
+        if parent is not None:
+            parent.evidence_ids.extend(i for i in new_ids if i not in parent.evidence_ids)
         if new_ids and self.track_session_evidence:
             seen = list(tool_context.state.get(SEEN_KEY) or [])
             seen += [i for i in new_ids if i not in seen]

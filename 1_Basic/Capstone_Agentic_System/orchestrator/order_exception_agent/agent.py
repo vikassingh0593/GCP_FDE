@@ -31,6 +31,7 @@ from common import config, results
 from common.harness.plugin import HarnessPlugin
 from orchestrator import answer_guard
 from orchestrator.a2a_client import make_check_fulfilment
+from orchestrator.analytics.agent import NAME as ANALYTICS_AGENT, make_analytics_tool, reply_from_result
 from orchestrator.tools import escalation
 from orchestrator.tools.events import (compare_before_after_change, get_carrier_events, get_recent_changes,
                                        get_warehouse_events)
@@ -38,6 +39,7 @@ from orchestrator.tools.knowledge import search_knowledge
 from orchestrator.tools.orders import get_order
 
 SERVICE = "orchestrator"
+AGENT_NAME = "order_exception_orchestrator"
 CURRENT_ORDER_KEY = escalation.CURRENT_ORDER_KEY       # session state: the order this conversation is about
 REJECTED = {"error": "This tool call is rejected."}    # what ADK returns when the analyst declines
 # The reply the model reads after a "no". Tool results are followed more reliably than instruction lines:
@@ -55,6 +57,14 @@ reservations, payment holds, carrier bookings or configuration.
 
 Session context
 - Current order in this session: {current_order_id?}
+
+Analytics across many orders
+- A question about counts, totals, lists or trends across orders, warehouses, carriers or changes
+  ("how many orders are pending?", "how many are delayed, by warehouse?", "which carrier has the most
+  exceptions?") goes to analytics_agent: pass the analyst's question as the request. Answer with
+  OUTCOME analytics_answer, CAUSE none, FULFILABLE not_applicable; give its numbers as it reports them
+  with its evidence ID, and under SOURCES copy the SQL it ran, exactly as it gave it. A question about one specific order is
+  not analytics: investigate it as below.
 
 How to investigate
 1. Find the order ID in the question. "This order" or "it" means the current order above. If the
@@ -133,7 +143,7 @@ Escalation
 - Otherwise call escalate_case only when the analyst asks for an escalation.
 
 Answer format (always, exactly these headings)
-OUTCOME: cause_named | check_next | escalate | not_found | no_problem | partial | clarify | answer | retrieval_answer
+OUTCOME: cause_named | check_next | escalate | not_found | no_problem | partial | clarify | answer | retrieval_answer | analytics_answer
 CAUSE: inventory_shortage | allocation_reserved | carrier_weather_hold | carrier_delay | payment_hold | warehouse_disruption | recent_change | none
 FULFILABLE: yes | no | not_now | no_under_current_rule | unknown | not_applicable
 ANSWER: two to four plain sentences that answer the question.
@@ -160,6 +170,7 @@ OUTCOME
 - clarify: you had to ask which order
 - answer: a follow-up asking one thing about an order already investigated in this session
 - retrieval_answer: answered only from runbooks or postmortems
+- analytics_answer: counts or lists across many orders, from analytics_agent
 CAUSE
 - carrier_weather_hold: the carrier's WX-HOLD exception
 - carrier_delay: any other carrier exception code (a silent carrier is not a cause: none)
@@ -175,7 +186,7 @@ FULFILABLE (can the assigned warehouse fulfil it?)
 - not_now: stock is there, but the warehouse can't pick or ship right now (an open disruption)
 - no_under_current_rule: stock is there, but reason code ALLOC-E107 makes it ineligible under the rule
 - unknown: stock not confirmed (stale, no record, or the check failed)
-- not_applicable: already shipped, or no order in the question
+- not_applicable: already shipped, or no single order in the question
 Every answer starts with the OUTCOME, CAUSE and FULFILABLE lines, follow-ups included.
 Code checks these three lines against the tool results and corrects any claim without proof.
 """
@@ -256,7 +267,8 @@ def required_calls(message: str, done: dict[str, dict], current_order: str | Non
 
 
 class RoutingPlugin(BasePlugin):
-    """Runs the checks a record always needs, in code, before the model writes anything.
+    """Runs the checks a record always needs, in code, before the model writes anything; and writes the
+    analytics sub-agent's reply once its query has succeeded (the rows need no rewording).
 
     Before each model call it works out the required checks from this turn's tool results; if there
     are any, it returns them as the model's response (function calls), so ADK runs them through the
@@ -265,15 +277,25 @@ class RoutingPlugin(BasePlugin):
     routed once the harness has blocked tools: the closing call must be free to answer.
     """
 
-    def __init__(self, harness: HarnessPlugin):
+    def __init__(self, harness: HarnessPlugin, agent_name: str = AGENT_NAME):
         super().__init__(name="routing")
         self.harness = harness
+        self.agent_name = agent_name         # routes only for the orchestrator, never for a sub-agent
 
     async def before_model_callback(self, *, callback_context, llm_request):
         from google.adk.models.llm_response import LlmResponse
 
         trace = self.harness.trace_for(callback_context.invocation_id)
         if trace is None or trace.tools_blocked:
+            return None
+        if callback_context.agent_name == ANALYTICS_AGENT:
+            # The analytics sub-agent's reply after a successful query is the query result itself.
+            reply = reply_from_result(llm_request.contents)
+            if reply is None:
+                return None
+            trace.add_event("ROUTED", tools=["analytics reply"])
+            return LlmResponse(content=types.Content(role="model", parts=[types.Part(text=reply)]))
+        if callback_context.agent_name != self.agent_name:
             return None
         contents = llm_request.contents or []
         turn = _turn_start(contents)
@@ -327,7 +349,8 @@ def after_tool(tool, args, tool_context, tool_response):
 
 
 ALLOWED_TOOLS = {"get_order", "check_fulfilment", "get_carrier_events", "get_warehouse_events",
-                 "get_recent_changes", "compare_before_after_change", "search_knowledge", "escalate_case"}
+                 "get_recent_changes", "compare_before_after_change", "search_knowledge", "escalate_case",
+                 "analytics_agent", "run_sql"}        # the sub-agent and its one tool share this harness
 
 
 def _model(name: str) -> Gemini:
@@ -337,12 +360,13 @@ def _model(name: str) -> Gemini:
 
 def build_root_agent(harness: HarnessPlugin, card_url: str | None = None, timeout: float | None = None) -> Agent:
     return Agent(
-        name="order_exception_orchestrator",
+        name=AGENT_NAME,
         model=_model(config.ORCHESTRATOR_MODEL),
         description="Investigates delayed retail orders with live data and runbooks; answers with cited evidence.",
         instruction=INSTRUCTION,
         tools=[get_order, make_check_fulfilment(card_url, timeout), get_carrier_events, get_warehouse_events, get_recent_changes,
-               compare_before_after_change, search_knowledge, escalation.make_escalate_tool()],
+               compare_before_after_change, search_knowledge, escalation.make_escalate_tool(),
+               make_analytics_tool()],
         after_model_callback=answer_guard.make_after_model_check(harness),
         before_tool_callback=order_in_scope,
         after_tool_callback=after_tool,

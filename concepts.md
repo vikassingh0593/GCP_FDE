@@ -850,6 +850,8 @@ Answering counts, totals and rankings from tables: a model writes SQL, and code 
 **Keep in mind**
 - Code decides whether SQL runs. The model is never trusted to police itself.
 - Never let the model invent business meaning: govern the metrics.
+- **A text-to-SQL sub-agent with self-correction:** the agent gets one tool (`run_sql`). Code parses and checks the query, BigQuery dry-runs it, and any error comes back as the tool result with BigQuery's message (without project paths or job IDs), so the model fixes the query; cap the attempts (three) and the harness still counts each one. Views should also leave out outside free text (carrier or ticket descriptions): query results are model input too. Once the query succeeds, its rows can be the sub-agent's reply as they are, written by code: the numbers stay unchanged and one model call is saved.
+- **A sub-agent's evidence belongs to its caller's run:** run as a tool (ADK `AgentTool`), the sub-agent shares the harness but runs as its own invocation, so its evidence IDs must be added to the caller's run; otherwise every number the final answer cites looks invented to the citation check.
 
 ---
 

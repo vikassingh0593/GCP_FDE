@@ -12,7 +12,8 @@ saved text is also masked there (phones, emails), before it reaches the session 
 Rules (each one is a test in tests/test_answer_guard_offline.py, plus one where the model was right):
   header
     - missing or not an allowed value                -> partial / none / unknown
-    - clarify, not_found, retrieval_answer           -> CAUSE none, FULFILABLE not_applicable (review: these
+    - clarify, not_found, retrieval_answer,
+      analytics_answer                               -> CAUSE none, FULFILABLE not_applicable (review: these
                                                         skipped every check and let any cause through)
   the run
     - stopped by the harness, and cause_named / no_problem -> partial
@@ -39,7 +40,8 @@ Rules (each one is a test in tests/test_answer_guard_offline.py, plus one where 
     - answer (follow-up)     its cause must be proven in this run or the previous turn's trace
                              (review: "answer" + recent_change with nothing looked up was accepted);
                              nothing investigated at all -> clarify; CAUSE always none (the
-                             cause belongs to the investigation)
+                             cause belongs to the investigation); the session's first look at an
+                             order is an investigation (no_problem or check_next), not a follow-up
   FULFILABLE
     - every stock claim must agree with the latest fresh fulfilment verdict, taken from the SAME call
       as its freshness (review: verdict from one call, "fresh" from another)
@@ -64,11 +66,11 @@ from typing import Any
 from common.masking import mask_text
 
 OUTCOMES = {"cause_named", "check_next", "escalate", "not_found", "no_problem", "partial", "clarify", "answer",
-            "retrieval_answer"}
+            "retrieval_answer", "analytics_answer"}
 CAUSES = {"inventory_shortage", "allocation_reserved", "carrier_weather_hold", "carrier_delay", "payment_hold",
           "warehouse_disruption", "recent_change", "none"}
 FULFILABLE = {"yes", "no", "not_now", "no_under_current_rule", "unknown", "not_applicable"}
-NO_INVESTIGATION = {"clarify", "not_found", "retrieval_answer"}
+NO_INVESTIGATION = {"clarify", "not_found", "retrieval_answer", "analytics_answer"}
 
 HEADER = re.compile(r"^\s*(OUTCOME|CAUSE|FULFILABLE)\s*:\s*([A-Za-z_]+)", re.M)
 LINE = {k: re.compile(rf"^\s*{k}\s*:.*$", re.M | re.I) for k in ("OUTCOME", "CAUSE", "FULFILABLE")}
@@ -235,6 +237,12 @@ def check(answer: str, results: list[dict], *, stopped: bool,
                    and not (f["carrier"] or {}).get("latest_exception_code") and not (f["carrier"] or {}).get("silent"))
         fix("outcome", "no_problem" if healthy else "check_next",
             "cause_named needs a cause; " + ("nothing is wrong with the order" if healthy else "none was proven"))
+    if h["outcome"] == "answer" and own_order and not previous_results:
+        # The first question about an order in this session looked it up: an investigation, not a follow-up.
+        healthy = (f["order"] and not f["order"].get("status_reason_code") and not (f["order"].get("overdue_hours") or 0) > 0
+                   and not (f["carrier"] or {}).get("latest_exception_code") and not (f["carrier"] or {}).get("silent"))
+        fix("outcome", "no_problem" if healthy else "check_next",
+            "the first question about this order is an investigation, not a follow-up")
     if h["outcome"] == "answer" and h["cause"] != "none":
         fix("cause", "none", "a one-fact follow-up carries no cause; the cause belongs to the investigation")
     if h["outcome"] == "escalate" and f["shipped"] and f["carrier"] is not None and f["carrier"].get("has_pickup"):

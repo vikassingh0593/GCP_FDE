@@ -68,7 +68,7 @@ def process_targets() -> dict[int, str]:
         program = Path(command.split()[0]).name.lower() if command.split() else ""
         # Only Python or adk itself: a shell whose command line merely mentions a module is never stopped.
         if pid_text.isdigit() and (program.startswith("python") or program == "adk") and any(m in command for m in MODULES):
-            found[int(pid_text)] = command.strip()
+            found[int(pid_text)] = command.strip().replace(f"{ROOT}/", "")     # shown relative to the project
     for port in PORTS:
         out = subprocess.run(["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"], capture_output=True, text=True).stdout
         for pid_text in out.split():
@@ -98,9 +98,12 @@ def _alive(pid: int) -> bool:
         return False
 
 
-def run(*, dry_run: bool = False, caches: bool = False, keep: tuple[Path, ...] = ()) -> int:
-    """Stop this project's processes, delete the runtime files; returns the bytes freed (or that would be)."""
-    processes = process_targets()
+def run(*, dry_run: bool = False, caches: bool = False, keep: tuple[Path, ...] = (), stop_processes: bool = True) -> int:
+    """Stop this project's processes, delete the runtime files; returns the bytes freed (or that would be).
+
+    stop_processes=False (run_all on exit): it has stopped its own services already, and must not stop
+    an eval or a CLI run started separately."""
+    processes = process_targets() if stop_processes else {}
     files = [p for p in file_targets(caches) if p not in keep]
     total = sum(size(p) for p in files)
     for pid, command in processes.items():

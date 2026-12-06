@@ -7,3 +7,5 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 from . import agent  # noqa: E402,F401  (adk web finds app / root_agent here)
+
+__all__ = ["agent"]

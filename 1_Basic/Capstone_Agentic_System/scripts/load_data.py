@@ -372,6 +372,10 @@ def main() -> None:
     log("step", "2. tables (WRITE_TRUNCATE)")
     load_tables(bq)
     load_register(bq)
+    from orchestrator.analytics.views import ensure_views
+
+    for view in ensure_views(bq):             # the analytics sub-agent's only data: no customer columns
+        log("ok", f"view {view.rsplit('.', 1)[-1]}")
 
     log("step", "3. docs sync")
     sync_docs(gcs, bucket, docs)

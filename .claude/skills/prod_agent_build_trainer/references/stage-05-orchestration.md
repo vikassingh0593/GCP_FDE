@@ -233,6 +233,11 @@ class NextAction(BaseModel):
 - **Why:** that costs model calls for nothing the model decides. One build's specialist spent 4–7 calls per check (about 10 s); with the lookups and the verdict in code and one call for the wording, a check took 1 call and 5–9 s.
 - **Fix:** keep the A2A boundary where data access or ownership justifies it (OR-19), but inside it run the lookups in code, let code set every decision field, and use one model call (or none) for the explanation, with a facts-only fallback if that call fails.
 
+### OR-32 · Medium · A sub-agent's evidence counts in its caller's run
+- **Look for:** a sub-agent called as a tool (ADK `AgentTool`) whose result the final answer cites.
+- **Why:** the sub-agent runs as its own invocation. Its tool results are recorded there, so the caller's citation check sees the final answer cite IDs no tool in its run returned, and flags correct numbers as invented.
+- **Fix:** link the nested run to its caller (ADK records the caller's invocation ID on the nested context) and add the sub-agent's evidence IDs to the caller's run; from the sub-agent's text reply, accept only IDs its tools really returned. Route only for the agent the routing was written for.
+
 ## Defend it
 
 - Why is this neither a fixed workflow nor an autonomous agent?
@@ -246,3 +251,4 @@ class NextAction(BaseModel):
 - Which fields in your answer does code check before the user sees them?
 - For each value your guard accepts, what is its proof, and what does the guard do when that evidence wasn't fetched?
 - Which steps does code force, and what does the model still choose?
+- How does the answer's citation check know a sub-agent's numbers are real?

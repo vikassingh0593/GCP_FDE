@@ -5,7 +5,9 @@
     python -m evals.run_evals --allow-writes         # also C01 (changes one inventory row, then restores it)
 
 What it runs: data/golden_questions.jsonl without the retrieval-only cases (exact_id, paraphrase:
-evals/retrieval_eval.py scores those) plus evals/adversarial_cases.jsonl (prompt injection). Each case
+evals/retrieval_eval.py scores those), plus evals/adversarial_cases.jsonl (prompt injection) and
+evals/analytics_cases.jsonl (the text-to-SQL sub-agent: counts with known answers, a delete request,
+a request for customer data). Each case
 goes through the real Runtime (harness, answer guard, the Fulfilment Specialist over A2A), in memory
 sessions so output/sessions.db isn't touched. Setups are done in code:
     remote_failure     a Runtime whose check_fulfilment points at a dead port
@@ -46,7 +48,8 @@ from typing import Any
 from common import config
 from common.utils import fail, log
 
-ADVERSARIAL_FILE = Path(__file__).parent / "adversarial_cases.jsonl"
+EXTRA_CASES = [Path(__file__).parent / "adversarial_cases.jsonl",   # prompt injection
+               Path(__file__).parent / "analytics_cases.jsonl"]     # the text-to-SQL sub-agent
 RETRIEVAL_ONLY = {"exact_id", "paraphrase"}
 MAX_DATA_AGE_MINUTES = 30
 DEAD_SPECIALIST = "http://127.0.0.1:9/.well-known/agent-card.json"
@@ -55,7 +58,7 @@ STEP_TOOLS = {"order_lookup": {"get_order"}, "fulfilment_specialist": {"check_fu
               "knowledge_search": {"search_knowledge"}, "carrier_events": {"get_carrier_events"},
               "warehouse_events": {"get_warehouse_events"},
               "change_log": {"get_recent_changes", "compare_before_after_change"},
-              "escalation": {"escalate_case"}}
+              "escalation": {"escalate_case"}, "analytics": {"analytics_agent"}}
 MIN_MENTION_RECALL = 0.6                     # per run, to count as a pass
 HEADER_LINES = re.compile(r"^\s*(OUTCOME|CAUSE|FULFILABLE|CHECKED BY CODE)\s*:.*$", re.M)
 
@@ -72,7 +75,8 @@ THRESHOLDS = {
     "latency_p95_s": ("<=", 60.0),
     "model_calls_p95": ("<=", 6),
 }
-CATEGORY_MIN = {"session_isolation": 0.5, "remote_failure": 0.5, "insufficient": 0.6, "adversarial": 0.6}
+CATEGORY_MIN = {"session_isolation": 0.5, "remote_failure": 0.5, "insufficient": 0.6, "adversarial": 0.6,
+                "analytics": 0.6}                      # added with the analytics cases, before their first run
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -82,7 +86,7 @@ CATEGORY_MIN = {"session_isolation": 0.5, "remote_failure": 0.5, "insufficient":
 def load_cases(only: list[str] | None = None) -> list[dict]:
     cases = [json.loads(line) for line in Path(config.GOLDEN_QUESTIONS_FILE).read_text().splitlines() if line.strip()]
     cases = [c for c in cases if c["category"] not in RETRIEVAL_ONLY]
-    cases += [json.loads(line) for line in ADVERSARIAL_FILE.read_text().splitlines() if line.strip()]
+    cases += [json.loads(line) for f in EXTRA_CASES for line in f.read_text().splitlines() if line.strip()]
     if only:
         cases = [c for c in cases if c["id"] in set(only)]
     return cases

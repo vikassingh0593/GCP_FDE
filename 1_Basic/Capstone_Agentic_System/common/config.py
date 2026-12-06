@@ -147,6 +147,8 @@ BQ_ESCALATIONS_TABLE = _str("BQ_ESCALATIONS_TABLE", "escalations")
 
 ORCHESTRATOR_MODEL = _str("ORCHESTRATOR_MODEL", "gemini-3.1-flash-lite")
 SPECIALIST_MODEL = _str("SPECIALIST_MODEL", "gemini-3.1-flash-lite")
+# The analytics sub-agent writes SQL; a stronger model can be set here without changing the orchestrator.
+ANALYTICS_MODEL = _str("ANALYTICS_MODEL", ORCHESTRATOR_MODEL)
 EMBEDDING_MODEL = _str("EMBEDDING_MODEL", "gemini-embedding-001")
 EMBEDDING_DIMENSION = _int("EMBEDDING_DIMENSION", 768)            # Gate 3
 RANKING_MODEL = _str("RANKING_MODEL", "semantic-ranker-default-005")   # pinned, see lab.env.example

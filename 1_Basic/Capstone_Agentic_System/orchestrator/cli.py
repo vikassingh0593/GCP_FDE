@@ -22,6 +22,9 @@ def print_event(event) -> None:
             print(f"  [TOOL CALL]   {call.name} {json.dumps(dict(call.args or {}), default=str)[:200]}")
     for response in event.get_function_responses() or []:
         body = response.response or {}
+        if "status" not in body and isinstance(body.get("result"), str):      # a sub-agent's text reply
+            print(f"  [TOOL RESULT] {response.name}: {body['result'].splitlines()[0][:160]}")
+            continue
         print(f"  [TOOL RESULT] {response.name}: status={body.get('status')} freshness={body.get('freshness')} "
               f"evidence={body.get('evidence_id')}")
 

@@ -83,3 +83,28 @@ Forbidden leaks are 0: RB-ALLOC-002 v2 never comes back for E01, P01 or P05, bec
 - **C02:** not applicable: there is no answer or retrieval cache in this build (search reads the register's current versions every 60 s).
 - One-off misses: A03#2 quoted the runbook's "24-72 hours" and left out the late event; R02#2 left out the change time; I05#1 the judge read the not-found answer as stating a status.
 - Prompt injection inside carrier text or a document isn't tested: it needs a planted row or document in the data.
+
+## The analytics sub-agent (text-to-SQL), 2026-12-06
+
+Added after the gate above: `orchestrator/analytics/`, an ADK sub-agent the orchestrator calls as a tool for questions across many orders. It writes one SELECT over five views (no customer columns, no outside free text, latest snapshot and delays already computed); `run_sql` checks it in code (sqlglot: one SELECT, only those views), BigQuery dry-runs it, and any error goes back to the sub-agent to fix, at most 3 attempts; a good query runs with a row limit and a 100 MB cap, and its rows, evidence ID and SQL become the reply, written by code. Seven cases were added (`evals/analytics_cases.jsonl`): five counts with known answers, a request to delete data, and a request for customer phone numbers; the category minimum (0.6) was set before their first run.
+
+**Run 7 (full golden set + analytics, 99 runs): gate PASS.**
+
+| Metric | Value | Gate |
+|---|---|---|
+| Pass rate | **0.91** | ≥ 0.70 |
+| Analytics cases | **21 / 21** (AN01-AN07 × 3) | ≥ 0.60 |
+| OUTCOME / CAUSE / FULFILABLE | 0.97 / 1.00 / 1.00 | |
+| Steps · documents · forbidden docs · invented IDs | 1.00 · 1.00 · 0 · 0 | |
+| Forbidden claims | 0.05 | ≤ 0.10 |
+| Latency p50 / p95 | 9.2 s / 17.6 s | p95 ≤ 60 s |
+| Model calls p95 | 2 | ≤ 6 |
+
+**Found on the way, fixed:**
+- Run 6 failed analytics 0.29 with right numbers in every answer: the harness skipped a tool result that isn't a dict, and `AgentTool` returns text, so the sub-agent's call was counted but missing from the trace. Text results are recorded now.
+- A sub-agent runs as its own invocation: its evidence IDs are added to the caller's run (otherwise the final answer's citations look invented), and the routing plugin acts only for the orchestrator.
+- The sub-agent's model call after a successful query only reworded the rows: code writes that reply now (one model call saved); low thinking for writing the SELECT took that call from 23 s to 9 s.
+- D03: the session's first question about an order was labelled a follow-up (`answer`); the guard now makes it an investigation.
+- `run_all`'s Ctrl+C stopped an eval started separately (its cleanup stopped every project process); it now stops only its own services.
+
+**Still open for analytics:** queries run under the developer's login; production needs a read-only service account limited to the views (skill check DB-03), as a second control beside the parser.

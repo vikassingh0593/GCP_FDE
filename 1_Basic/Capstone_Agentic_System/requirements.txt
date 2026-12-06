@@ -35,6 +35,9 @@ SQLAlchemy>=2.0.30,<3.0.0
 aiosqlite>=0.20.0,<1.0.0
 greenlet>=3.0.0
 
+# Text-to-SQL: the analytics sub-agent's queries are parsed and checked in code before they run.
+sqlglot>=25.0.0
+
 # HTTP client: A2A calls, web tests.
 httpx>=0.27.0,<1.0.0
 
