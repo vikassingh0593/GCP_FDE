@@ -222,6 +222,17 @@ class NextAction(BaseModel):
 | Remote agent on `localhost`, card URL in code | Remote agent on Cloud Run or Agent Engine behind IAM; card URLs from configuration, with an allowlist |
 | A remote call waits up to 600 s | A timeout from the latency budget; "unavailable" is a normal result |
 
+### OR-30 · High · The checks a record always needs are routed in code
+- **Look for:** routing rules (which lookups an order, ticket or account needs) written only in the instruction.
+- **Why:** the model skips steps the instruction lists. In one build's evaluation it skipped the runbook search in 4 of 6 runs and the stock check on a follow-up ("how many are reserved?" answered from the earlier turn).
+- **Fix:** work out the required checks and their arguments from what this turn's tools already returned, and run them in code: a plugin in front of the harness returns them as the model's function calls (marked with ADK's `skip_thought_signature_validator`, which Gemini 3 requires on calls it didn't produce), so they pass the tool gate without a model call, each once per turn. Never route during a closing call after the harness blocked tools. Test the rounds for each record type. Forcing each step with function-calling mode ANY also works, but every step then costs a model call (measured: 43 s against 20 s).
+- **Go deeper:** concepts.md §14 (routing in code).
+
+### OR-31 · Medium · A specialist whose model decides nothing runs its lookups in code
+- **Look for:** a remote specialist whose model picks the same fixed lookups every time, then code overwrites every field it wrote.
+- **Why:** that costs model calls for nothing the model decides. One build's specialist spent 4–7 calls per check (about 10 s); with the lookups and the verdict in code and one call for the wording, a check took 1 call and 5–9 s.
+- **Fix:** keep the A2A boundary where data access or ownership justifies it (OR-19), but inside it run the lookups in code, let code set every decision field, and use one model call (or none) for the explanation, with a facts-only fallback if that call fails.
+
 ## Defend it
 
 - Why is this neither a fixed workflow nor an autonomous agent?
@@ -234,3 +245,4 @@ class NextAction(BaseModel):
 - What does the user see when the specialist is down?
 - Which fields in your answer does code check before the user sees them?
 - For each value your guard accepts, what is its proof, and what does the guard do when that evidence wasn't fetched?
+- Which steps does code force, and what does the model still choose?

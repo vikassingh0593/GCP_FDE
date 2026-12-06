@@ -151,6 +151,16 @@ Never let the model guess what is missing.
 | Missing context | Checks skipped | Fail closed |
 | Serving | Single loop | Server with one active request per session |
 
+### RT-17 · Medium · Context compaction is off, or its model calls are counted
+- **Look for:** events compaction enabled next to a harness that counts model calls.
+- **Why:** in ADK the event summarizer calls the model directly, past every plugin hook: those calls aren't budgeted, traced or stopped.
+- **Fix:** for short investigations leave compaction off and say why; otherwise wrap the summarizer's model so the harness counts its calls.
+
+### RT-18 · Medium · A developer UI gets a labelled dev identity in its own entry
+- **Look for:** how `adk web` (or any dev UI that sends no trusted context) is used against a fail-closed harness.
+- **Why:** weakening the served app's context check to make a dev UI work removes fail-closed for everyone.
+- **Fix:** a separate, training-only entry adds a plugin in front of the harness that fills in a clearly labelled developer identity when none was sent; the served app and the CLI never load it, and a test proves the served app still refuses.
+
 ## Defend it
 
 - What belongs in the trusted context, and why is it frozen?
@@ -159,3 +169,4 @@ Never let the model guess what is missing.
 - Plugin or callback: how do you choose?
 - What does your system do if the trace is missing?
 - What does the user get when a budget stops the run halfway?
+- How do you watch a run step by step without weakening fail-closed?

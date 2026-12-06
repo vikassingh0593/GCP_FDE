@@ -108,6 +108,7 @@ Real errors from building agents in this course. Match the symptom, then give th
 |---|---|---|---|
 | The trace or log shows `[phone]` inside an evidence ID that the answer cites in full | The phone pattern matched an ID whose hash is all digits | Anchor the pattern so it can't start after a letter, digit, underscore or hyphen; test it on every ID format | SE-16 |
 | Facts checks fail with ages that are all off by the same few hours, while the answers look right | The run started hours after the test data was generated; the answer key holds ages at generation time | Regenerate and load right before the run, and have the runner refuse data older than its limit | EV-21 |
+| `400 INVALID_ARGUMENT ... Function call is missing a thought_signature in functionCall parts` on the model call after a step your code added | Gemini 3 requires a thought signature on every function call in the history, and a call your code put there (a routed check, an injected tool call) has none | Set `thought_signature=google.adk.utils.content_utils.SKIP_THOUGHT_SIGNATURE_VALIDATOR` on every function-call part your code creates | OR-30 |
 
 ## If it isn't listed
 

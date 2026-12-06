@@ -153,6 +153,16 @@ Unknown action rejected · tool budget enforced · repetition detected · failur
 - **Fix:** write the generation time to a manifest with the data; the runner refuses to start (or flags the run) past a limit such as 30 minutes, or scores relative times against the generation time. Regenerate and load the data right before each run. Builds on EV-17.
 - **Go deeper:** concepts.md §21 (test data that keeps its meaning).
 
+### EV-22 · High · The judge is a different model from the system
+- **Look for:** the judge model next to the system's model.
+- **Why:** the same model has the same blind spots, so a fact it leaves out of an answer is also one it doesn't notice is missing when grading.
+- **Fix:** grade with another model (another family or size), keep EV-18's calibration, and switch automatically if the setting equals the system's model.
+
+### EV-23 · Medium · A turn is scored across all its runs
+- **Look for:** how the eval collects tools and citations when a turn pauses for a human confirmation.
+- **Why:** the question and the reply to the confirmation are two runs. Scoring only the last one made a required step that ran before the pause look missing.
+- **Fix:** collect the tools, model calls and citations of every run in the turn; decline drafts automatically so an eval never writes.
+
 ## Defend it
 
 - Which golden cases would catch an invented cause when evidence is missing?
@@ -162,3 +172,4 @@ Unknown action rejected · tool budget enforced · repetition detected · failur
 - What evidence do you have that a blocked tool really didn't run?
 - How do you know a change helped, and not run-to-run noise?
 - How old was the test data when this run started, and could that alone fail a case?
+- Which model grades your answers, and why not the system's own?

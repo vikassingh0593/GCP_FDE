@@ -131,11 +131,13 @@ Step names are platform-agnostic. The GCP service is in (brackets). The table un
         ▼
  Q7 ORCHESTRATOR AGENT — answer directly · ask back · knowledge · analytics ·
         │   relationships · hand-off; several tools per turn allowed;
-        │   a message that names a record gets a fresh lookup first
-        │   (ADK on Agent Engine · Gemini; before_model callback forces it)
+        │   a message that names a record gets a fresh lookup first, then
+        │   the checks that record always needs, run in code (no model call)
+        │   (ADK on Agent Engine · Gemini; a routing plugin before the harness)
         ▼
  Q8 TOOL GATE (before every tool) — budgets, repeated-call fingerprint,
-        │   authorization against the trusted context, argument validation
+        │   authorization against the trusted context, argument validation,
+        │   a record ID only if named now or the session's own record
         │   (ADK before_tool callback)          └── block ──► controlled result
         ▼
  ┌────────────────────┬────────────────────┬────────────────────┬────────────────────┐
@@ -215,7 +217,7 @@ Step names are platform-agnostic. The GCP service is in (brackets). The table un
 | Q4 Input screening | Model Armor | AI Gateway guardrails |
 | Q5 Session load | Agent Engine Sessions (`VertexAiSessionService`), Cloud SQL (`DatabaseSessionService`) | Lakebase (managed Postgres) |
 | Q6 Risk classification | Gemini called by code | Foundation Model API called by code |
-| Q7 Orchestrator agent | ADK on Agent Engine, Gemini; `before_model_callback` setting function-calling mode ANY for a fresh lookup | Agent Framework (e.g. LangGraph), Agent Bricks Supervisor Agent |
+| Q7 Orchestrator agent | ADK on Agent Engine, Gemini; a routing plugin that returns the required checks as function calls (fresh lookup first) | Agent Framework (e.g. LangGraph), Agent Bricks Supervisor Agent |
 | Q8 Tool gate | ADK `before_tool` callback | Checks in agent code; Unity Catalog permissions on tools |
 | K1 Query embedding | Vertex AI embeddings | Foundation Model APIs / Vector Search managed embeddings |
 | K2 Hard filters + entitlements | BigQuery `WHERE`, Vertex AI Vector Search filters, row-level security | Vector Search filters, Unity Catalog row filters |
@@ -249,6 +251,7 @@ Step names are platform-agnostic. The GCP service is in (brackets). The table un
 - Evidence a known step always needs is fetched by code, by metadata tags, not left to the model's search wording.
 - A check corrects what is saved, not only what is shown: the session history is the next turn's context.
 - A question about a named record is answered from a fresh lookup, never from an earlier turn's numbers.
+- The checks a record always needs run in code, with arguments taken from what this turn's tools returned; the model answers once from all of it. A record tool never reads an ID nobody named.
 - A wrong route is unhelpful, never unsafe.
 
 ---

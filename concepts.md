@@ -717,6 +717,8 @@ A model that decides which tools to call to complete a task.
 - The Runner executes; the root agent orchestrates.
 - Docstrings are part of the prompt, so write them clearly.
 - Nothing reaches long-term memory unless code saves it.
+- **Routing in code for the checks a record always needs:** an instruction alone doesn't make a model run every step (it skips the stock check, the runbook search, a fresh read for a follow-up). Work out the required checks and their arguments from what this turn's tools already returned, and run them without a model round-trip: a before-model plugin returns them as the model's function calls, so they pass the same tool gate, and the model is called once, to answer from all of it. Forcing each step with function-calling mode ANY works too, but every forced step is a model call (in one build: 6 calls and 43 s, against 1 call and 20 s routed in code). Never route during a closing call after the budget stopped tools. Gemini 3 rejects a function call in the history without a thought signature: mark calls the model never produced with ADK's `skip_thought_signature_validator` placeholder.
+- **A record tool reads only a record the user named, or the one the session is about:** asked about "the order we just looked at" in a new session, a model looked up an order of its own choosing (the example ID in its instruction). Check the ID in a before-tool callback and refuse anything else with "ask which one"; keep real IDs out of instruction examples.
 
 ---
 
@@ -1084,6 +1086,8 @@ The code around an agent that gives every request a trusted identity, hard limit
 - The model reasons; the runtime establishes identity and control.
 - Block before execution. Recording a call after it ran is not control.
 - Grade the execution report, not only the answer: how it ended, the counts, and whether a blocked tool actually ran.
+- **Context compaction can bypass the harness:** in ADK the event summarizer calls the model directly, so plugin hooks never see those calls and budgets don't count them. For short investigations, leave compaction off; otherwise wrap the summarizer's model and count its calls.
+- **A developer UI that sends no trusted context:** a fail-closed harness refuses `adk web` (no correlation ID, no user). Give it a separate, training-only entry that adds a clearly labelled developer identity in front of the harness; the served app stays fail-closed.
 
 ---
 
@@ -1198,6 +1202,8 @@ Knowing whether the system is good, and which step broke when it isn't.
 - If retrieval misses the evidence, changing the answer model won't help.
 - Evaluate retrieval separately from generation.
 - One passing run is not evidence, and a gate rerun until it passed means nothing.
+- **The judge is a different model from the system it grades:** the same model shares the same blind spots, so its misses and the system's line up. Keep the judge's calibration (negations, who decides, conditions and header values like "none" are not claims) and read its failures by hand.
+- **Score the whole turn:** when a turn pauses for a human confirmation, the question and the reply to the confirmation are two runs. Collect the tools and citations of both, or a required step that ran before the pause looks missing.
 
 ---
 

@@ -146,6 +146,12 @@
 | MCP server on `127.0.0.1`, URL in code | MCP server on Cloud Run behind IAM, URL from configuration |
 | The agent sees every tool a server publishes | `tool_filter` lists the tools this agent needs |
 
+### AG-21 · High · A record tool reads only a record the user named or the session is about
+- **Look for:** what stops a lookup tool from being called with an ID the user never gave.
+- **Why:** asked about "the order we just looked at" in a fresh session, a model looked up the example order ID from its own instruction and answered about it. Nothing leaked, but the answer was about the wrong record.
+- **Fix:** a before-tool callback allows the ID only if it appears in this turn's message or is the session's current record, and otherwise returns a policy error ("ask which one"). Keep real IDs out of instruction examples.
+- **Go deeper:** concepts.md §14.
+
 ## Defend it
 
 - What does the model actually see of a tool?
@@ -155,3 +161,4 @@
 - When does a capability belong on an MCP server instead of in your agent's code?
 - What does your model see when a person declines its tool call?
 - The user asks about the same record twice. Where does the second answer's data come from?
+- What stops your agent from looking up a record nobody asked about?
