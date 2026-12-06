@@ -306,3 +306,30 @@ def test_a_declined_escalation_saves_nothing_and_reads_as_declined(runtime):
     assert runtime.writes == []
     outcomes = [t["outcome"] for t in final.trace["tools"]]
     assert "not_run" in outcomes or "declined" in outcomes
+
+
+def test_the_request_deadline_fires_while_a_sync_tool_is_still_running(runtime, monkeypatch):
+    """A sync BigQuery tool runs in the tool thread pool, so the event loop stays free and the deadline
+    (asyncio.wait_for) fires on time. On the loop itself, the deadline would wait for the query to end."""
+    import time as clock
+
+    from orchestrator import runtime as runtime_module
+
+    def slow_query(sql, params, source):
+        clock.sleep(3)                                     # a BigQuery call that hangs past the deadline
+        return []
+
+    monkeypatch.setattr(query, "run_query", slow_query)
+    monkeypatch.setattr(runtime_module.config, "REQUEST_DEADLINE_SECONDS", 1)
+    runtime.use_script([{"name": "get_order", "args": {"order_id": "ORD-78421"}}, "never reached"])
+
+    async def go():
+        session = await runtime.create_session("analyst-test")
+        started = clock.perf_counter()
+        turn = await runtime.run_turn("analyst-test", session.id, "Why is ORD-78421 late?")
+        return turn, clock.perf_counter() - started
+
+    turn, elapsed = asyncio.run(go())
+    assert turn.timed_out and elapsed < 2.5                # the deadline, not the 3 s query, ended the turn
+    assert turn.answer.startswith("OUTCOME: partial")
+    assert turn.trace["termination"] == "REQUEST_DEADLINE_EXCEEDED"      # abandon() still wrote the trace

@@ -17,7 +17,7 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from google.adk.agents.run_config import RunConfig
+from google.adk.agents.run_config import RunConfig, ToolThreadPoolConfig
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
@@ -28,6 +28,11 @@ from orchestrator import answer_guard
 from orchestrator.order_exception_agent.agent import build_app
 
 CONFIRMATION = "adk_request_confirmation"       # ADK's function call when a tool needs the analyst's yes/no
+# Sync tools (BigQuery calls) run in this pool, not on the event loop. On the loop, a 20 s query would
+# block everything: the request deadline (asyncio.wait_for) couldn't fire, and in the web app every other
+# analyst's request would wait. Caveat: a thread can't be killed, so a timed-out query finishes in the
+# background (bounded by its own 20 s limit) while the analyst already has the partial answer.
+TOOL_THREADS = 4
 
 
 @dataclass
@@ -69,7 +74,10 @@ class Runtime:
 
         async def consume():
             async for event in self.runner.run_async(user_id=user_id, session_id=session_id, new_message=message,
-                                                     run_config=RunConfig(custom_metadata=ctx.to_metadata())):
+                                                     run_config=RunConfig(
+                                                         custom_metadata=ctx.to_metadata(),
+                                                         tool_thread_pool_config=ToolThreadPoolConfig(
+                                                             max_workers=TOOL_THREADS))):
                 events.append(event)
                 if on_event:
                     on_event(event)
