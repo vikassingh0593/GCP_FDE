@@ -2,7 +2,7 @@
 
 A rebuild of capstone 02, the Retail Order Exception & Supply Chain Control Tower. An analyst asks why an order is delayed. An orchestrator agent (ADK + Gemini) investigates it with live BigQuery data, asks a separate **Fulfilment Specialist over A2A** whether the assigned warehouse can fulfil it, reads the runbooks and postmortems for the procedure, and answers in a fixed format with an evidence ID behind every fact. Questions across many orders ("how many orders are pending, by warehouse?") go to an **analytics sub-agent** that writes read-only SQL over safe views and fixes its own query when BigQuery rejects it. Code, not the prompt, checks what matters: a harness enforces budgets and records every run; routing in code makes sure the checks an order needs actually run; an answer guard corrects any cause or stock claim the evidence doesn't prove.
 
-The first build is in `../session-20-5thNov-Capstone-1/capstone/capstone-submissions/`. This one started from its setup, data and load scripts and was written from scratch with the review findings built in ([`docs/review_findings.md`](docs/review_findings.md)). Results: [`docs/evaluation.md`](docs/evaluation.md).
+The first build is in `../session-20-5thNov-Capstone-1/capstone/capstone-submissions/`. This one started from its setup, data and load scripts and was written from scratch with the review findings built in ([`docs/review_findings.md`](docs/review_findings.md)). Results: [`docs/evaluation.md`](docs/evaluation.md). The whole request flow on one page, every check and what it stops: [`docs/control-tower-request-flow.pdf`](docs/control-tower-request-flow.pdf).
 
 ## Layout
 
@@ -34,7 +34,7 @@ Capstone_Agentic_System/
 ├── dev_ui/                      adk web entry (training only): the real agent with a labelled dev identity
 ├── evals/                       run_evals.py (end to end, judge, gate), retrieval_eval.py, adversarial cases
 ├── tests/                       offline tests (no cloud)
-├── docs/                        evaluation.md, review_findings.md
+├── docs/                        evaluation.md, review_findings.md, control-tower-request-flow.pdf
 └── output/                      created at run time, git-ignored: sessions, logs, traces, caches, eval results
 ```
 
