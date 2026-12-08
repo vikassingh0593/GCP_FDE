@@ -1,0 +1,41 @@
+My agent answers a supply-chain question with 1–2 model calls. Code makes every decision that matters.
+⠀
+In supply chain ops, one confident wrong answer means a wrong escalation or a missed SLA, so reliability belongs in the runtime, not the prompt.
+⠀
+My Google Cloud capstone is a control tower where an analyst asks "Why is this order late?". I built it around one rule: the model writes the answer; the harness decides what is true.
+⠀
+𝗧𝗵𝗿𝗲𝗲 𝗮𝗴𝗲𝗻𝘁𝘀:
+→ Orchestrator: investigates one order with live BigQuery data
+→ Fulfilment Specialist: a separate service, reached only over A2A
+→ Analytics sub-agent: text-to-SQL for questions across many orders
+⠀
+𝗕𝘂𝗶𝗹𝘁 𝘄𝗶𝘁𝗵:
+→ Google ADK: Runner, plugins, callbacks, AgentTool
+→ Gemini 3.1 Flash-Lite on Vertex AI
+→ BigQuery: tables, safe views, VECTOR_SEARCH
+→ Document AI, Vertex AI embeddings + Ranking API
+→ FastAPI, sqlglot, Python
+⠀
+𝗪𝗵𝗮𝘁 𝗜'𝗱 𝗽𝘂𝘁 𝗶𝗻 𝗮𝗻𝘆 𝗮𝗴𝗲𝗻𝘁𝗶𝗰 𝗵𝗮𝗿𝗻𝗲𝘀𝘀:
+1. 𝗥𝗼𝘂𝘁𝗲 𝗶𝗻 𝗰𝗼𝗱𝗲. The checks an order always needs run without asking the model.
+2. 𝗙𝗮𝗶𝗹 𝗰𝗹𝗼𝘀𝗲𝗱. No trusted user context, no run.
+3. 𝗣𝘂𝘁 𝗯𝘂𝗱𝗴𝗲𝘁𝘀 𝗶𝗻 𝘁𝗵𝗲 𝗿𝘂𝗻𝗻𝗲𝗿, 𝗻𝗼𝘁 𝘁𝗵𝗲 𝗽𝗿𝗼𝗺𝗽𝘁: 8 model calls, 10 tool calls, repeat and failure limits, a 90 s soft stop and a 105 s hard deadline.
+4. 𝗠𝗮𝗸𝗲 𝘁𝗼𝗼𝗹𝘀 𝗿𝗲𝘁𝘂𝗿𝗻 𝗲𝘃𝗶𝗱𝗲𝗻𝗰𝗲: status, an ID to cite and freshness. Never a raw traceback.
+5. 𝗖𝗵𝗲𝗰𝗸 𝘁𝗵𝗲 𝗮𝗻𝘀𝘄𝗲𝗿 𝗮𝗳𝘁𝗲𝗿 𝘁𝗵𝗲 𝗺𝗼𝗱𝗲𝗹. Every cited ID must come from this run, and stale data can't name a cause. In one run it caught the model saying an ineligible order could ship.
+6. 𝗦𝗵𝗿𝗶𝗻𝗸 𝘄𝗵𝗮𝘁 𝘁𝗵𝗲 𝗺𝗼𝗱𝗲𝗹 𝗰𝗮𝗻 𝘀𝗲𝗲: views without customer columns, allowlisted fields, masked logs.
+7. 𝗣𝘂𝘁 𝘁𝗲𝘅𝘁-𝘁𝗼-𝗦𝗤𝗟 𝗯𝗲𝗵𝗶𝗻𝗱 𝗰𝗼𝗱𝗲: sqlglot (one SELECT, five views) → dry run → capped run. BigQuery's error is the fix instruction, max 3 tries.
+8. 𝗖𝗮𝗿𝗿𝘆 𝗲𝘃𝗶𝗱𝗲𝗻𝗰𝗲 𝗮𝗰𝗿𝗼𝘀𝘀 𝗮𝗴𝗲𝗻𝘁 𝗯𝗼𝘂𝗻𝗱𝗮𝗿𝗶𝗲𝘀. My analytics cases scored 0.29 with every number right: the sub-agent's evidence IDs never reached the citation check.
+9. 𝗟𝗲𝘁 𝗮 𝗽𝗲𝗿𝘀𝗼𝗻 𝗮𝗽𝗽𝗿𝗼𝘃𝗲 𝗲𝘃𝗲𝗿𝘆 𝘄𝗿𝗶𝘁𝗲. Escalations are drafted, validated, then confirmed.
+10. 𝗧𝗿𝗲𝗮𝘁 𝗶𝗻𝗴𝗲𝘀𝘁𝗶𝗼𝗻 𝗮𝘀 𝗽𝗮𝗿𝘁 𝗼𝗳 𝘁𝗵𝗲 𝗵𝗮𝗿𝗻𝗲𝘀𝘀: versioned documents, a pinned parser, chunks with provenance, paid steps cached.
+11. 𝗧𝗿𝗮𝗰𝗲 𝗲𝘃𝗲𝗿𝘆 𝘀𝘁𝗲𝗽, sub-agents linked to their parent run.
+12. 𝗧𝘂𝗻𝗲 𝗲𝗮𝗰𝗵 𝗮𝗴𝗲𝗻𝘁. Low thinking cut the SQL agent's call from 23 s to 9 s.
+⠀
+𝗥𝗲𝘀𝘂𝗹𝘁𝘀 on golden + adversarial cases: 0.91 pass rate over 99 runs, analytics 21 of 21, about 9 s per answer.
+⠀
+Built on synthetic data. Swipe the slides: slide 1 traces one question through all 12 steps; slide 2 is ingestion.
+⠀
+Running multi-agent systems in production? How do you carry evidence IDs and freshness checks across agent boundaries?
+⠀
+Repo in the first comment.
+⠀
+#AgenticAI #GoogleCloud #ADK #Gemini #A2A
